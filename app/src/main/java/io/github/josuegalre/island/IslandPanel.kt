@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,12 +21,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -43,6 +47,30 @@ fun Context.openSession(id: String) {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(this, "Instalá OpenChamber para abrir la sesión.", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+internal fun BriefCard(icon: Int, summary: String, square: Boolean, modifier: Modifier) {
+    // Brief fixes wide cards at 64dp. With ellipsis, autoSize alone can clip descenders.
+    val density = LocalDensity.current
+    val titleSize = with(density) { 22.dp.toSp().value.coerceIn(10f, 15f).sp }
+    val summarySize = with(density) { 19.dp.toSp().value.coerceIn(9f, 13f).sp }
+    val symbol: @Composable () -> Unit = { Image(painterResource(icon), null, Modifier.size(32.dp)) }
+    Row(modifier.padding(horizontal = if (square) 12.dp else 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (!square) symbol()
+        Column {
+            if (square) {
+                symbol()
+                Spacer(Modifier.height(12.dp))
+            }
+            Text(stringResource(R.string.brief_title), color = Color.White, fontWeight = FontWeight.SemiBold,
+                lineHeight = 1.33.em, autoSize = TextAutoSize.StepBased(10.sp, titleSize),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(summary, color = Muted, lineHeight = 1.38.em, autoSize = TextAutoSize.StepBased(9.sp, summarySize),
+                maxLines = if (square) 2 else 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 

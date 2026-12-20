@@ -30,6 +30,15 @@ import kotlin.random.Random
 
 private const val ITEM = "sessions"
 
+private val Board.failed get() = problem != null || (pending.isEmpty() && result?.failed == true)
+
+private val Board.statusIcon get() = when {
+    failed -> R.drawable.failure
+    pending.isNotEmpty() -> R.drawable.hand
+    result != null -> R.drawable.success
+    else -> R.drawable.cube
+}
+
 class IslandService : ComposeIslandProviderService() {
     private val main = MainScope()
     private val connection by lazy { Connection(this) }
@@ -190,15 +199,8 @@ class IslandService : ComposeIslandProviderService() {
         if (hub == null && board.problem == null || !unlocked()) return
         val ask = board.pending.firstOrNull()
         val result = board.result
-        val failed = board.problem != null || (ask == null && result?.failed == true)
-        val icon = when {
-            failed -> R.drawable.failure
-            ask != null -> R.drawable.hand
-            result != null -> R.drawable.success
-            else -> R.drawable.cube
-        }
         val line = when {
-            failed -> "Error"
+            board.failed -> "Error"
             ask != null -> ask.title
             result != null -> "Listo"
             else -> board.summary
@@ -209,18 +211,18 @@ class IslandService : ComposeIslandProviderService() {
             else -> board.active.size.toString()
         }
         val item = IslandItemPayload(
-            key = ITEM, priority = 35, priorityOverride = if (ask != null && !failed) 17 else null,
+            key = ITEM, priority = 35, priorityOverride = if (ask != null && !board.failed) 17 else null,
             compactVisible = board.lead != null && board.problem == null,
             compact = listOf(IslandCellPayload("activity", "status", count, IslandTone.NONE)),
             line = IslandLinePayload(line, board.lineEnd, "status", IslandTone.NONE),
             expanded = IslandExpandedPayload(240, scrollable = true),
         )
-        val brief = BriefCardPayload("overview", "OpenChamber", board.summary, "status", IslandTone.NONE,
-            onTap = IslandAction(IslandActionType.EXPAND_ITEM, ITEM))
+        val brief = BriefCardPayload("overview", getString(R.string.brief_short_title), board.summary, "status",
+            IslandTone.NONE, pageHeightDp = 240, drawsContent = true)
         val payload = IslandPayload(items = listOf(item), briefCards = listOf(brief))
         val key = ask?.key ?: result?.let { "${it.session}:${it.message}" }
         send {
-            it.publish(payload, mapOf("status" to requireNotNull(getDrawable(icon)).toBitmap(72, 72)))
+            it.publish(payload, mapOf("status" to requireNotNull(getDrawable(board.statusIcon)).toBitmap(72, 72)))
             if (key != null && key != lastPeek && board.problem == null) it.peek(ITEM, 3_500)
         }
         if (board.problem == null) lastPeek = key
@@ -235,6 +237,11 @@ class IslandService : ComposeIslandProviderService() {
     override fun ExpandedContent(itemKey: String) {
         val info = hostInfoState.value ?: return
         if (hub == null && board.problem == null) return
+        if (IslandSurfaceKey.isCard(itemKey)) {
+            BriefCard(board.statusIcon, board.summary, IslandSurfaceKey.cardShape(itemKey) == IslandCardShape.SQUARE,
+                Modifier.fillMaxSize().islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } })
+            return
+        }
         val density = LocalDensity.current
         LaunchedEffect(Unit) { refresh() }
         val clearance = with(density) { info.cameraClearancePx.toDp() }

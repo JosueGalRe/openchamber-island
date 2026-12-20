@@ -14,6 +14,10 @@ Provider de [Essentials](https://github.com/sameerasw/essentials) para ver y res
 
 La línea muestra el proyecto. Al expandir, vas a ver el nombre de la máquina si el hub lo informa y la descripción de cada opción cuando esté disponible. Si el contenido no cabe, usá **Subir** y **Bajar**. En Essentials 23.1, deslizar hacia la cámara cierra la isla.
 
+En **Brief**, tocá la tarjeta de OpenChamber para ver las sesiones y responder. Deslizá hacia la derecha para volver a Brief.
+
+<img src="docs/images/brief.png" width="350" alt="Tarjeta de Brief con el estado «1 sesión activa» debajo de OpenChamber">
+
 **Desconectar** borra el acceso guardado en Android. Para invalidar el token también en el servidor, revocá el cliente en OpenChamber. Si el token vence, desconectá y volvé a conectar.
 
 ### HTTP en red local
@@ -29,7 +33,7 @@ Desde la 0.1.1, **Conectar por HTTP** acepta IP privadas, loopback, IPv6 local y
 - Al apagar la pantalla o perder el host, se cierra el stream. Al desbloquear, se recupera el estado. No hay polling periódico ni foreground service. Las notificaciones con la pantalla apagada dependen de la app oficial y su configuración de push.
 - Un permiso puede cambiar sin que el servidor emita un aviso. Antes de responder se verifican de nuevo la sesión, el directorio y la solicitud completa. Si el estado está incompleto o cambió, no se envía la respuesta.
 - Los avisos de éxito y error dependen de lo que emita el hub. El último resultado dura 20 segundos. Al expandir una vista previa sin saltos de línea, la isla pide el mensaje original si el aviso incluye su ID. Solo recupera los saltos si el texto coincide y respeta el recorte del aviso. Por HTTP, el mensaje original también viaja sin cifrar.
-- Brief muestra un resumen; las cuotas y el consumo de tokens quedan fuera de esta versión.
+- Brief muestra un resumen en la tarjeta ancha y en la cuadrada. Las cuotas y el consumo de tokens quedan fuera de esta versión.
 
 ## Compilar
 

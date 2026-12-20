@@ -5,7 +5,10 @@
 2. **Hierarchy.** A single compact cell shows the white cube and active count, or the
    raised hand and decision count. The line names the event and project, falling
    back to the machine. Keep the machine name in the expanded header.
-   Order: decisions, failure, result, running. No idle badge. Show a summary in Brief.
+   Order: decisions, failure, result, running. No idle badge. In Brief, stack
+   OpenChamber (15sp semibold) over the summary (13sp). Scale both with
+   the system font setting up to the available width and height.
+   Tapping the whole card opens the shared session panel inside Brief.
 3. **Material.** Black host; white ink, #B7B7BD secondary, #1C1D1F inset, #242426
    controls. #FFAE58 for requests, #71DEA2 success, #FFAAA5 failure. Use symbols
    and labels with colour. Use dark ink on the single warm action.
@@ -23,6 +26,10 @@
    with descriptions. Cap the scroll area at 480dp for questions and 390dp
    elsewhere. On overflow, keep 48dp scroll controls below it: Essentials
    handles swipes itself and only forwards taps. Never truncate an approval.
+   Brief owns the background and gestures. In its 64dp wide card,
+   center a 32dp status icon beside the text with a 12dp gap and 16dp insets.
+   In a square, move the icon above the text and allow two summary lines.
+   Keep the card transparent and scroll only inside the opened panel.
 7. **Motion.** The host animates its shell. Crossfade local feedback in 150ms with
    system motion scale. No looping effects. Keep the selected decision stable.
 8. **Accessibility.** 48dp minimum action height, text labels, named icon actions,
