@@ -26,6 +26,7 @@
     <string name="recent">Recientes</string>
     <string name="recent_count">Recientes · %1$d</string>
     <string name="stop">Detener</string>
+    <string name="stop_session">Detener sesión: %1$s</string>
     <string name="confirm_stop">¿Detener esta sesión?</string>
     <string name="stop_explanation">Se interrumpe el turno en %1$s. Se conservan los cambios que ya hizo.</string>
     <string name="cancel">Cancelar</string>

@@ -21,8 +21,10 @@
    Offer a text action to open the session for custom answers when allowed.
    Keep paragraph breaks in the result without revealing more than the preview.
    In the list, keep the session title and machine above one line of live
-   activity. Align elapsed time to the right. A separate red Detener action
-   opens a confirmation with the project, machine, session and Cancelar.
+   activity. Align elapsed time to the right. Use OpenChamber's 24dp stop
+   square (red outline, 20% fill) in a separate 48dp target named for the
+   session. Keep Detener and Cancelar in the confirmation with project,
+   machine and session.
    Keep that turn fixed until the user leaves. Never interrupt from a row tap.
    Put Recientes below active sessions. Use the existing success and failure
    symbols. Opening a result pins it; its change count opens a scrollable list

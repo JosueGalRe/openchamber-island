@@ -22,11 +22,11 @@ En **Brief**, tocá la tarjeta de OpenChamber para ver las sesiones y responder.
 
 ## Sesiones y resultados
 
-En **Ver sesiones** podés seguir el comando o archivo en uso y el tiempo transcurrido del turno. Tocá el título para abrir el chat. Para interrumpir el turno, tocá **Detener**, revisá la sesión, el proyecto y la máquina, y confirmá. Los cambios hechos hasta ese momento se conservan. El contador y **Detener** requieren que el hub informe el inicio del turno. Si hay una decisión pendiente, la isla muestra la solicitud.
+En **Ver sesiones** podés seguir el comando o archivo en uso y el tiempo transcurrido del turno. Tocá el título para abrir el chat. Para interrumpir el turno, tocá el cuadrado rojo, revisá la sesión, el proyecto y la máquina, y confirmá con **Detener**. Los cambios hechos hasta ese momento se conservan. El contador y el cuadrado requieren que el hub informe el inicio del turno. Si hay una decisión pendiente, la isla muestra la solicitud.
 
 **Recientes** guarda en memoria el último aviso de éxito o error de hasta diez sesiones. Tocá uno para leer la vista previa. Si aparece el total de archivos y líneas, tocalo para ver las rutas y el detalle por archivo.
 
-<img src="docs/images/sessions.png" width="350" alt="Actividad en vivo, tiempo y Detener por sesión, con un resultado reciente">
+<img src="docs/images/sessions.png" width="350" alt="Actividad en vivo, tiempo e ícono rojo para detener cada sesión, con un resultado reciente">
 <img src="docs/images/changes.png" width="350" alt="Resultado con líneas agregadas y eliminadas por archivo">
 
 ## HTTP en red local
@@ -61,4 +61,4 @@ Los APK quedan en `app/build/outputs/apk/`. Debug y release aplican las mismas r
 
 ## Verificación
 
-Capturas de Android 17 arm64 con Essentials 23.1 y datos sintéticos. En el emulador se probó la actualización desde 0.1.3, la actividad de dos máquinas, el contador, Recientes, los cambios por archivo, Detener con un turno vigente y otro obsoleto, los permisos, las preguntas y la suspensión de conexiones al apagar la pantalla. Falta medir consumo y verificar la distribución con Duo y Apple Music en hardware.
+Capturas de Android 17 arm64 con Essentials 23.1 y datos sintéticos. En el emulador se probaron las actualizaciones de 0.1.3 a 0.2.0 y de 0.2.0 a 0.2.1, la actividad de dos máquinas, el contador, Recientes, los cambios por archivo, Detener con un turno vigente y otro obsoleto, los permisos, las preguntas y la suspensión de conexiones al apagar la pantalla. Falta medir consumo y verificar la distribución con Duo y Apple Music en hardware.

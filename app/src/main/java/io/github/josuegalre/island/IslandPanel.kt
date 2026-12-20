@@ -214,8 +214,9 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                         }
                     }
                     if (start != null && entry.directory.isNotBlank() && onStop != null) {
-                        TextButton(onClick = { onStop(Stop(entry, start)) }) {
-                            Text(stringResource(R.string.stop), color = Red)
+                        IconButton(onClick = { onStop(Stop(entry, start)) }) {
+                            Icon(painterResource(R.drawable.stop),
+                                contentDescription = stringResource(R.string.stop_session, entry.title), tint = Red)
                         }
                     }
                 }
