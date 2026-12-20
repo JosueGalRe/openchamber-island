@@ -6,6 +6,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
@@ -81,6 +83,10 @@ class Hub(val url: HttpUrl, val token: String) {
     private val stream = EventSources.createFactory(http.newBuilder()
         .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
     private val known = mutableMapOf<String, Session>()
+    private val models = mutableMapOf<String, SessionModel>()
+    private var turns = emptyMap<String, Turn>()
+    private val catalogs = linkedMapOf<String, Map<String, CatalogModel>>()
+    private val reads = Semaphore(3)
     private val stopping = mutableMapOf<String, Long>()
     private val nodes = mutableMapOf<String, String>()
     private var localName: String? = null
@@ -166,6 +172,50 @@ class Hub(val url: HttpUrl, val token: String) {
         displayData("api/session/${session.id}/message", session.directory, mapOf(
             (if (cursor == null) "order" to "desc" else "cursor" to cursor), "limit" to limit.toString()))
 
+    internal suspend fun catalog(directory: String): Map<String, CatalogModel> {
+        if (directory.isBlank()) return emptyMap()
+        catalogs[directory]?.let { return it }
+        val data = reads.withPermit { displayData("api/model", directory) } ?: return emptyMap()
+        val catalog = buildMap {
+            for (entry in data["data"]?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyMap()) {
+                val model = entry.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val provider = model.text("providerID") ?: continue
+                val id = model.text("id") ?: continue
+                put("$provider/$id", CatalogModel(model.text("name") ?: id, model.obj("limit")?.number("context")))
+            }
+        }
+        if (catalogs.size >= 8) catalogs.remove(catalogs.keys.first())
+        catalogs[directory] = catalog
+        return catalog
+    }
+
+    internal suspend fun quotaProviders(): List<String>? {
+        val providers = displayData("api/quota/providers")?.get("providers")?.takeIf { it.isJsonArray } ?: return null
+        return providers.asJsonArray.mapNotNull {
+            when {
+                it.isJsonPrimitive && it.asJsonPrimitive.isString -> it.asString
+                it.isJsonObject -> it.asJsonObject.text("id") ?: it.asJsonObject.text("providerId")
+                else -> null
+            }?.takeIf(identifier::matches)
+        }.distinct().filterNot { it == "github-copilot-addon" }
+    }
+
+    internal suspend fun quota(id: String): Quota {
+        require(identifier.matches(id))
+        val data = reads.withPermit { displayData("api/quota/$id") }
+        return data?.quota(id) ?: Quota(id, emptyList())
+    }
+
+    internal suspend fun completed(since: Long, until: Long): List<Completion> {
+        val page = displayData("api/session", query = mapOf("limit" to "200")) ?: return emptyList()
+        return completions(page, since, until)
+    }
+
+    internal suspend fun progress(session: Session, turn: Turn, observed: () -> Long): Progress? {
+        val page = reads.withPermit { messages(session, 1) } ?: return null
+        return runCatching { progress(page.objects("data").first(), turn, observed()) }.getOrNull()
+    }
+
     private suspend fun promptFor(session: Session, messageId: String): String? {
         var cursor: String? = null
         var matched = false
@@ -207,8 +257,9 @@ class Hub(val url: HttpUrl, val token: String) {
     }
 
     // The notification SSE carries status only. The extra socket belongs to the visible list.
-    internal fun tools(sessions: List<Session>) = callbackFlow {
+    internal fun tools(sessions: List<Session>, onProgress: (ProgressEvent) -> Unit = {}) = callbackFlow {
         val ids = sessions.map { it.id }.toSet()
+        val deltas = mutableMapOf<String, Long>()
         val calls = mutableMapOf<String, List<Tool>>()
         fun update(id: String, event: ToolEvent? = null, initial: List<Tool> = emptyList()) {
             synchronized(calls) {
@@ -231,8 +282,17 @@ class Hub(val url: HttpUrl, val token: String) {
                 }
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching { toolEvent(text) }.getOrNull()?.let {
-                    if (it.session in ids) update(it.session, it)
+                val event = runCatching { progressEvent(text) }.getOrNull() ?: return
+                if (event.session !in ids) return
+                if (event.delta) {
+                    val now = System.currentTimeMillis()
+                    if (now - (deltas[event.session] ?: 0) < 1_000) return
+                    deltas[event.session] = now
+                }
+                event.tool?.let { update(it.session, it) }
+                launch {
+                    event.model?.let { models[event.session] = it }
+                    onProgress(event)
                 }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { close() }
@@ -260,9 +320,10 @@ class Hub(val url: HttpUrl, val token: String) {
         return restoreLineBreaks(notice.message, text)
     }
 
-    private suspend fun session(id: String): Session {
+    private suspend fun session(id: String, withModel: Boolean = false): Session {
         val data = json("api/session/$id").getAsJsonObject("data")
         require(data.text("id") == id)
+        if (withModel) data.sessionModel()?.let { models[id] = it }
         val dir = data.getAsJsonObject("location")?.text("directory") ?: data.text("directory").orEmpty()
         val node = if (dir.startsWith("/nodes/")) dir.removePrefix("/nodes/").substringBefore('/') else null
         if (node == null && localName == null) {
@@ -281,21 +342,30 @@ class Hub(val url: HttpUrl, val token: String) {
         return Session(id, data.text("title") ?: id, dir, if (node == null) localName ?: url.host else nodes[node] ?: node)
     }
 
-    suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList()): Board {
+    suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList(), pin: String? = null): Board {
         val state = status()
         val offset = state.serverTime?.minus(System.currentTimeMillis()) ?: 0L
         val result = notice?.takeUnless { it.session in state.ids }
         val ids = state.ids + listOfNotNull(result?.session)
-        known.keys.retainAll(ids + history.map { it.session })
+        val pinned = pin?.takeIf(identifier::matches)
+        known.keys.retainAll(ids + history.map { it.session } + listOfNotNull(pinned))
+        for ((id, turn) in state.running) {
+            if (turn.startedAt != null && turns[id]?.startedAt != turn.startedAt) known.remove(id)
+        }
+        turns = state.running
+        models.keys.retainAll(known.keys)
         stopping.keys.retainAll(state.running.keys)
         suspend fun lookup(id: String) =
             known[id] ?: try {
-                session(id).also { known[id] = it }
+                session(id, withModel = true).also { known[id] = it }
             } catch (_: IOException) {
                 Session(id, id, "", "Sin identificar")
             }
-        return Board(ids.map { lookup(it) }, state.pending, result, turns = state.running, clockOffset = offset,
-            recent = history.map { Finished(lookup(it.session), it) })
+        val sessions = ids.map { lookup(it) }
+        val recent = history.map { Finished(lookup(it.session), it) }
+        val fixed = pinned?.let { lookup(it) }
+        return Board(sessions, state.pending, result, turns = state.running, clockOffset = offset,
+            recent = recent, pinned = fixed, models = models.mapValues { (id, model) -> model.copy(tokens = state.context[id]) })
     }
 
     suspend fun interrupt(session: Session, startedAt: Long, stillActive: () -> Boolean) {

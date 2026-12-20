@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.edit
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -13,6 +14,12 @@ import javax.crypto.spec.GCMParameterSpec
 class Connection(context: Context) {
     val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     val configured get() = preferences.contains("hub")
+    var pinned: String?
+        get() = preferences.getString("pin", null)?.takeIf(identifier::matches)
+        set(value) = preferences.edit { putString("pin", value) }
+    var lockedAt: Long
+        get() = preferences.getLong("lockedAt", 0)
+        set(value) = preferences.edit { putLong("lockedAt", value) }
 
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -30,7 +37,8 @@ class Connection(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val encrypted = cipher.doFinal("${hub.url}\n${hub.token}".toByteArray())
-        check(preferences.edit().putString("hub", Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
+        check(preferences.edit().remove("pin").remove("lockedAt")
+            .putString("hub", Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
     }
 
     fun read(): Hub? {
@@ -41,5 +49,5 @@ class Connection(context: Context) {
         return Hub(hubAddress(url), token)
     }
 
-    fun clear() = preferences.edit().remove("hub").apply()
+    fun clear() = preferences.edit { clear() }
 }

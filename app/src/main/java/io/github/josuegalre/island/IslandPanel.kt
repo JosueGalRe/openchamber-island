@@ -44,6 +44,8 @@ import kotlinx.coroutines.launch
 val Orange = Color(0xFFFFAE58)
 val Green = Color(0xFF71DEA2)
 val Red = Color(0xFFFFAAA5)
+val Yellow = Color(0xFFFFDA70)
+internal val Warning.label get() = if (this == Warning.COMMAND) R.string.command_warning else R.string.quiet_warning
 val Muted = Color(0xFFB7B7BD)
 val Wash = Color(0xFF242426)
 
@@ -82,12 +84,13 @@ internal fun BriefCard(icon: Int, summary: String, square: Boolean, modifier: Mo
 }
 
 @Composable
-private fun Subject(session: Session) {
+private fun Subject(session: Session, model: String?) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Image(painterResource(R.drawable.cube), null, Modifier.size(32.dp))
         Column {
             Text(session.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Text(session.project.ifBlank { session.id }, color = Muted, fontSize = 13.sp)
+            if (model != null) Text(model, color = Muted, fontSize = 13.sp)
         }
     }
 }
@@ -170,15 +173,17 @@ private fun Elapsed(start: Long, offset: Long) {
 
 @Composable
 private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: (String) -> Unit,
-                        onAsk: (Ask) -> Unit, onResult: (Finished) -> Unit, onStop: ((Stop) -> Unit)?) {
+                        onAsk: (Ask) -> Unit, onResult: (Finished) -> Unit, onStop: ((Stop) -> Unit)?,
+                        models: Map<String, String>, brief: Boolean, onPin: (Session?) -> Unit,
+                        recap: Recap?, onDismissRecap: () -> Unit, onProgress: (ProgressEvent) -> Unit) {
     val running = board.active.filter { session ->
         session.directory.isNotBlank() && board.pending.none { it.session == session.id }
     }
     var revision by remember { mutableIntStateOf(0) }
-    val tools by produceState(emptyMap<String, Tool?>(), hub, running, board.turns, revision) {
+    val tools by produceState(emptyMap<String, Tool?>(), hub, running, board.turns.mapValues { it.value.startedAt }, revision) {
         value = emptyMap()
         if (hub != null && running.isNotEmpty()) {
-            hub.tools(running).conflate().catch { emit(emptyMap()) }.collect { value = it }
+            hub.tools(running, onProgress).conflate().catch { emit(emptyMap()) }.collect { value = it }
             value = emptyMap()
         }
     }
@@ -186,33 +191,54 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
         Text(board.summary, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
     }
-    for (entry in board.active) {
+    if (recap != null) RecapCard(recap, board, onOpen, onAsk, onDismissRecap, onPin.takeIf { brief })
+    val pinned = board.pinned.takeIf { brief }
+    val recent = board.recent.ifEmpty { listOfNotNull(board.latest) }
+    val active = board.active
+    val entries = listOfNotNull(pinned) + active.filterNot { it.id == pinned?.id }
+    for (entry in entries) {
         val requests = board.pending.filter { it.session == entry.id }
+        val idle = entry !in active
+        val previous = recent.find { it.session.id == entry.id && idle }
+        val warning = board.warnings[entry.id]
         for (request in requests.ifEmpty { listOf(null) }) {
+            if (request != null && recap?.requests?.contains(request.key) == true) continue
             val turn = board.turns[entry.id]
             val start = turn?.startedAt?.takeIf { request == null }
             key(entry.id, request?.key) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).clickable {
-                        if (request != null) onAsk(request) else onOpen(entry.id)
+                        if (request != null) onAsk(request) else if (previous != null) onResult(previous) else onOpen(entry.id)
                     }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Image(painterResource(if (request != null) R.drawable.hand else R.drawable.cube),
+                        Image(painterResource(when {
+                            request != null -> R.drawable.hand
+                            warning != null -> R.drawable.warning
+                            previous != null -> if (previous.notice.failed) R.drawable.failure else R.drawable.success
+                            else -> R.drawable.cube
+                        }),
                             null, Modifier.size(21.dp))
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                            Text(entry.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            if (request != null) Text("${entry.machine} · ${request.title}", color = Orange, fontSize = 13.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(entry.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                if (start != null) Elapsed(start, board.clockOffset)
+                            }
+                            Text(listOf(entry.project, entry.machine).filter { it.isNotBlank() }.joinToString(" · "),
+                                color = Muted, fontSize = 13.sp)
+                            models[entry.id]?.let { Text(it, color = Muted, fontSize = 13.sp) }
+                            if (request != null) Text(request.title, color = Orange, fontSize = 13.sp)
+                            else if (idle) Text(previous?.notice?.message ?: stringResource(R.string.idle),
+                                color = if (previous?.notice?.failed == true) Red else Muted,
+                                fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             else {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(entry.machine, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                                    if (start != null) Elapsed(start, board.clockOffset)
-                                }
                                 Crossfade(activityLabel(tools[entry.id], turn?.retrying == true),
                                     animationSpec = tween(150), label = "Actividad") {
                                     Text(it, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
+                                if (warning != null) Text(stringResource(warning.label), color = Yellow, fontSize = 13.sp)
                             }
                         }
                     }
+                    if (brief) Pin(entry, pinned?.id == entry.id, onPin)
                     if (start != null && entry.directory.isNotBlank() && onStop != null) {
                         IconButton(onClick = { onStop(Stop(entry, start)) }) {
                             Icon(painterResource(R.drawable.stop),
@@ -223,9 +249,9 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
             }
         }
     }
-    val recent = board.recent.ifEmpty { listOfNotNull(board.latest) }
-    if (recent.isNotEmpty()) Text(stringResource(R.string.recent), color = Muted, fontSize = 13.sp)
-    for (item in recent) {
+    val history = recent.filterNot { it.session.id == pinned?.id && it.session !in active }
+    if (history.isNotEmpty()) Text(stringResource(R.string.recent), color = Muted, fontSize = 13.sp)
+    for (item in history) {
         val notice = item.notice
         Row(Modifier.fillMaxWidth().clickable { onResult(item) }.heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -235,8 +261,10 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                 Text("${item.session.machine} · ${notice.message}", color = if (notice.failed) Red else Muted,
                     fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+            if (brief) Pin(item.session, pinned?.id == item.session.id, onPin)
         }
     }
+    if (brief) Quotas(hub, revision)
 }
 
 @Composable
@@ -258,12 +286,18 @@ private fun Changes(files: List<FileChange>) {
 }
 
 @Composable
-fun IslandPanel(
+internal fun IslandPanel(
     board: Board,
     padding: Dp = 16.dp,
     onRefresh: () -> Unit,
     onOpen: (String) -> Unit,
     hub: Hub? = null,
+    live: Boolean = true,
+    brief: Boolean = false,
+    recap: Recap? = null,
+    onDismissRecap: () -> Unit = {},
+    onPin: (Session?) -> Unit = {},
+    onProgress: (ProgressEvent) -> Unit = {},
     onStop: (suspend (Session, Long) -> Unit)? = null,
     demoChanges: List<FileChange>? = null,
     onReply: suspend (Session, Ask, String) -> Unit,
@@ -272,8 +306,8 @@ fun IslandPanel(
     val turnChanged = stringResource(R.string.turn_changed)
     val stopUnknown = stringResource(R.string.stop_unknown)
     // Keep one request pinned: an incoming event must never replace a button under a finger.
-    var selected by remember { mutableStateOf(board.pending.firstOrNull()) }
-    var finished by remember { mutableStateOf(board.latest.takeIf { selected == null }) }
+    var selected by remember { mutableStateOf(board.pending.firstOrNull()?.takeUnless { brief || recap?.requests?.contains(it.key) == true }) }
+    var finished by remember { mutableStateOf(board.latest.takeIf { board.pending.isEmpty() && !brief }) }
     var stopping by remember { mutableStateOf<Stop?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
@@ -282,6 +316,25 @@ fun IslandPanel(
     val result = finished?.notice
     val stop = stopping
     val session = finished?.session ?: board.sessions.find { it.id == ask?.session }
+    val labels = mutableMapOf<String, String>()
+    val entries = when {
+        board.problem != null -> emptyList()
+        stop != null -> listOf(stop.session)
+        session != null -> listOf(session)
+        else -> (board.active + listOfNotNull(board.pinned.takeIf { brief })).distinctBy { it.id }
+    }
+    for ((dir, group) in entries.filter { it.id in board.models }.groupBy { it.directory }) key(dir) {
+        val catalog by produceState(emptyMap<String, CatalogModel>(), hub, dir) {
+            if (hub != null && board.problem == null) value = hub.catalog(dir)
+        }
+        for (entry in group) {
+            val ref = board.models.getValue(entry.id)
+            val model = catalog[ref.key]
+            val name = model?.name ?: ref.id
+            val percent = ref.percent(if (hub == null && demoChanges != null) 200_000L else model?.limit)
+            labels[entry.id] = if (percent == null) name else stringResource(R.string.model_context, name, percent)
+        }
+    }
     val tint = when {
         board.problem != null || result?.failed == true || stop != null -> Red
         ask != null -> Orange
@@ -339,7 +392,7 @@ fun IslandPanel(
                     } else if (stop != null && onStop != null) {
                         val stopped = stringResource(R.string.stopped)
                         Text(stringResource(R.string.confirm_stop), fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                        Subject(stop.session)
+                        Subject(stop.session, labels[stop.session.id])
                         Text(stringResource(R.string.stop_explanation, stop.session.machine), color = Muted, fontSize = 15.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Action(stringResource(R.string.cancel), Modifier.weight(1f), onClick = ::list)
@@ -363,7 +416,7 @@ fun IslandPanel(
                             Text(session.machine, Modifier.weight(1f), color = Muted, fontSize = 13.sp,
                                 textAlign = androidx.compose.ui.text.style.TextAlign.End)
                         }
-                        Subject(session)
+                        Subject(session, labels[session.id])
                         val command = ask?.kind == "permission" && ask.choices.isNotEmpty()
                         val message = if (ask != null) ask.description else {
                             val notice = requireNotNull(result)
@@ -396,7 +449,7 @@ fun IslandPanel(
                                 }
                             }
                         } else Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.id) }
-                        if (board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
+                        if (brief || recap != null || board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
                             TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.view_sessions), color = Muted)
                             }
@@ -411,8 +464,9 @@ fun IslandPanel(
                             }
                         }
                     } else {
-                        SessionList(board, hub, onRefresh, onOpen, { selected = it }, { finished = it },
-                            if (onStop == null) null else { target -> stopping = target })
+                        SessionList(board, hub.takeIf { live }, onRefresh, onOpen, { selected = it }, { finished = it },
+                            if (onStop == null) null else { target -> stopping = target },
+                            labels, brief, onPin, recap, onDismissRecap, onProgress)
                     }
                 }
             }

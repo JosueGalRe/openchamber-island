@@ -117,6 +117,125 @@ class HubTest {
     }
     private fun MockWebServer.next() = requireNotNull(takeRequest(1, TimeUnit.SECONDS))
 
+    @Test fun pinSurvivesIdleAndUsesTheProjectModelWithoutASecondCompactSession() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val snapshot = busy.replace("\"pending\"", """"context":{"ses_1":{"state":"measured","tokens":128000}},"pending"""")
+            server.serve(snapshot, detail.replace("\"title\"", """"model":{"providerID":"qa","id":"m"},"title""""), nodes,
+                """{"data":[{"providerID":"other","id":"m","name":"Wrong"},
+                   {"providerID":"qa","id":"m","name":"Model","limit":{"context":200000}}]}""",
+                snapshot.replace("busy", "idle").replace("measured", "compacted"))
+            val board = hub.board(null, pin = session.id)
+            assertEquals(session, board.pinned)
+            assertEquals(listOf(session), board.active)
+            val model = board.models.getValue(session.id)
+            val catalog = hub.catalog(session.directory)
+            assertEquals("Model", catalog[model.key]?.name)
+            assertEquals(64, model.percent(catalog[model.key]?.limit))
+            assertNull(model.percent(0))
+            assertSame(catalog, hub.catalog(session.directory))
+            val idle = hub.board(null, pin = session.id)
+            assertEquals(session, idle.pinned)
+            assertTrue(idle.active.isEmpty())
+            assertNull(idle.lead)
+            assertNull(idle.models.getValue(session.id).tokens)
+            repeat(3) { server.next() }
+            val call = server.next()
+            assertEquals("/api/model", call.path)
+            assertEquals("%2Fnodes%2Faabbccddeeff%2Fapp%20ui", call.getHeader("x-opencode-directory"))
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test fun liveStepUsesTheReportedTotalOrTheWholeBreakdown() {
+        fun step(tokens: String) = progressEvent("""{"type":"event","payload":{"type":"session.step.ended",
+            "data":{"sessionID":"ses_1","tokens":$tokens}}}""")!!.tokens
+        assertEquals(42L, step("""{"total":42,"input":20}"""))
+        assertEquals(45L, step("""{"input":10,"output":8,"reasoning":2,"cache":{"read":20,"write":5}}"""))
+        assertNull(step("{}"))
+        assertNull(progressEvent("""{"type":"event","payload":{"type":"session.viewed","data":{"sessionID":"ses_1"}}}"""))
+    }
+
+    @Test fun quotaWindowsIncludeEachModelAndSurviveAnUnavailableProvider() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve("""{"providers":["a","b","a","../bad","github-copilot-addon"]}""",
+                """{"ok":true,"providerName":"A","usage":{
+                  "windows":{"5h":{"remainingPercent":17.9,"resetAt":1800000000000},"credits":{"valueLabel":"20 USD"}},
+                  "models":{"Pro":{"windows":{"7d":{"usedPercent":99,"resetAt":"2026-12-20T00:00:00Z"}}}}}}""")
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertEquals(listOf("a", "b"), hub.quotaProviders())
+            val quota = hub.quota("a")
+            assertEquals("A", quota.provider)
+            assertEquals(Window("5h", 18, null, 1800000000000), quota.windows.first())
+            assertEquals("20 USD", quota.windows[1].value)
+            assertEquals(Window("Pro · 7d", 1, null, 1797724800000), quota.windows.last())
+            assertTrue(hub.quota("b").windows.isEmpty())
+            assertEquals(listOf("/api/quota/providers", "/api/quota/a", "/api/quota/b"), List(3) { server.next().path })
+        }
+    }
+
+    @Test fun recapUsesOnlyConfirmedOutcomesInTheLockIntervalAndStillPendingRequests() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve("""{"data":[{"id":"old","outcome":"succeeded","time":{"idle":100}},
+                {"id":"ok","outcome":"succeeded","time":{"idle":110}},
+                {"id":"error","outcome":"failed","time":{"idle":200}},
+                {"id":"ok","outcome":"interrupted","time":{"idle":105}},
+                {"id":"unknown","time":{"updated":150}},{"id":"../bad","outcome":"failed","time":{"idle":150}},
+                {"id":"new","outcome":"succeeded","time":{"idle":201}}]}""")
+            val done = hub.completed(100, 200)
+            assertEquals(listOf("error", "ok"), done.map { it.id })
+            assertEquals("succeeded", done.last().outcome)
+            assertEquals("/api/session?limit=200", server.next().path)
+            val asks = parse(status).pending
+            val recap = Recap(done, setOf(asks.first().key))
+            assertEquals(recap, recap.current(Board(pending = asks)))
+            assertEquals(emptySet<String>(), recap.current(Board())?.requests)
+            assertNull(recap.copy(completed = emptyList()).current(Board()))
+        }
+    }
+
+    @Test fun inactivityUsesRecentWorkAndCommandDeadlineUsesTheRunningCall() {
+        val last = JsonParser.parseString("""{"type":"assistant","time":{"created":5000,"streamed":123000},"content":[
+            {"type":"tool","name":"bash","time":{"ran":6000,"completed":8000},"state":{"status":"completed"}},
+            {"type":"tool","name":"read","time":{"ran":8000},"state":{"status":"running"}},
+            {"type":"tool","name":"bash","time":{"ran":20000},"state":{"status":"running"}}]}""").asJsonObject
+        val reading = requireNotNull(progress(last, Turn(5000), 0))
+        assertNull(reading.warning(422999))
+        assertEquals(Warning.QUIET, reading.warning(423000))
+        assertEquals(620000L, reading.nextCheck(423000))
+        assertEquals(Warning.COMMAND, reading.warning(620000))
+        assertNull(reading.nextCheck(620000))
+        assertNull(progress(last, Turn(5000), 500000)?.warning(550000))
+        assertEquals(Warning.COMMAND, progress(last, Turn(5000), 619999)?.warning(620000))
+        assertNull(progress(last, Turn(10000), 0))
+        assertNull(progress(last, Turn(null), 0))
+    }
+
+    @Test fun aHubStatusConfirmationDoesNotRestartTheInactivityTimer() {
+        val snapshot = busy.replace("\"turnStartedAt\"", "\"lastUpdateAt\":304000,\"turnStartedAt\"")
+        val turn = parse(snapshot).running.getValue(session.id)
+        val prompt = JsonParser.parseString("""{"type":"user","time":{"created":5000}}""").asJsonObject
+        assertEquals(Warning.QUIET, progress(prompt, turn, 0)?.warning(305000))
+    }
+
+    @Test fun waitingForFirstTokenCountsFromThePromptAndHonorsActivityDuringLookup() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val prompt = """{"data":[{"type":"user","time":{"created":1000}}]}"""
+            server.serve(prompt, prompt, """{"data":[{"type":"idle","time":{"created":1000}}]}""")
+            assertEquals(Warning.QUIET, hub.progress(session, Turn(1000)) { 0 }?.warning(301000))
+            assertNull(hub.progress(session, Turn(1000)) { 300000 }?.warning(301000))
+            assertNull(hub.progress(session, Turn(1000)) { 0 })
+            repeat(3) {
+                val request = server.next()
+                assertEquals("/api/session/ses_1/message?order=desc&limit=1", request.path)
+                assertEquals("v1", request.getHeader("x-openchamber-part-shells"))
+            }
+        }
+    }
+
     @Test fun tracksServerTimeAndRecentResultsWithoutKeepingTheCompactCellAlive() = runBlocking {
         val state = parse(busy.replace("busy", "retry"))
         assertEquals(Turn(5000, true), state.running[session.id])
@@ -150,8 +269,8 @@ class HubTest {
             {"type":"tool","id":"a","name":"bash","state":{"status":"running","input":{"command":"pnpm test"}}}]}""")
         val initial = runningTools(message.asJsonObject)
         assertEquals(listOf(Tool("a", "bash", "pnpm test")), initial)
-        fun event(type: String, fields: String) = toolEvent("""{"type":"event","payload":{
-            "type":"session.tool.$type","data":{"sessionID":"ses_1","id":"b",$fields}}}""")
+        fun event(type: String, fields: String) = progressEvent("""{"type":"event","payload":{
+            "type":"session.tool.$type","data":{"sessionID":"ses_1","id":"b",$fields}}}""")?.tool
         assertNull(event("input.delta", """"delta":"ignore""""))
         val started = initial.applyEvent(event("input.started", """"name":"edit"""")!!)
         val called = started.applyEvent(event("called", """"input":{"filePath":"C:\\src\\Panel.kt"}""")!!)

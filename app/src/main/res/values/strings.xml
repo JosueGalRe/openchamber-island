@@ -42,4 +42,24 @@
     <string name="open_session">Abrir en OpenChamber</string>
     <string name="view_sessions">Ver sesiones</string>
     <string name="refresh">Actualizar</string>
+    <string name="model_context">%1$s · %2$d %% contexto</string>
+    <string name="pin_session">Fijar en Brief: %1$s</string>
+    <string name="unpin_session">Soltar en Brief: %1$s</string>
+    <string name="pinned_name">Fijada · %1$s</string>
+    <string name="idle">Sin actividad</string>
+    <string name="quiet_warning">Sin actividad por 5 min</string>
+    <string name="command_warning">Más de 10 min en ejecución</string>
+    <string name="quota_title">Cuotas restantes</string>
+    <string name="quota_loading">Consultando…</string>
+    <string name="quota_missing">Sin datos de cuota</string>
+    <string name="quota_empty">Sin proveedores configurados</string>
+    <string name="quota_reset">Reinicia el %1$s</string>
+    <string name="quota_remaining">%1$d %%</string>
+    <string name="recap">Con la pantalla bloqueada</string>
+    <string name="completed_count">Finalizadas · %1$d</string>
+    <string name="dismiss_recap">Cerrar resumen</string>
+    <string name="completed">Listo</string>
+    <string name="failed">Error</string>
+    <string name="interrupted">Interrumpida</string>
+    <string name="demo_done">Publicar la actualización</string>
 </resources>

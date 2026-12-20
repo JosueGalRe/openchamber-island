@@ -31,17 +31,36 @@ internal fun runningTools(message: JsonObject): List<Tool> {
     }.takeLast(MAX_TOOLS)
 }
 
-internal fun toolEvent(frame: String): ToolEvent? {
-    if (!frame.contains("session.tool.") || frame.contains("\"session.tool.input.delta\"")) return null
+internal data class ProgressEvent(val session: String, val model: SessionModel?, val tokens: Long?,
+                                  val tool: ToolEvent?, val delta: Boolean)
+
+internal fun progressEvent(frame: String): ProgressEvent? {
+    if (!frame.contains("session.")) return null
     val envelope = JsonParser.parseString(frame).asJsonObject
     if (envelope.text("type") != "event") return null
-    val event = envelope.getAsJsonObject("payload") ?: return null
-    val ended = when (event.text("type")) {
+    val event = envelope.obj("payload") ?: return null
+    val type = event.text("type") ?: return null
+    if (!type.startsWith("session.tool.") && !type.startsWith("session.step.") &&
+        type != "session.text.delta" && type != "session.reasoning.delta" && type != "session.model.selected") return null
+    val data = event.obj("data") ?: return null
+    val id = data.text("sessionID") ?: return null
+    return ProgressEvent(id, data.sessionModel(), data.tokenCount(), toolEvent(type, data), type.endsWith(".delta"))
+}
+
+internal fun JsonObject.tokenCount(): Long? {
+    val tokens = obj("tokens") ?: return null
+    tokens.number("total")?.takeIf { it > 0 }?.let { return it }
+    val cache = tokens.obj("cache")
+    return listOfNotNull(tokens.number("input"), tokens.number("output"), tokens.number("reasoning"),
+        cache?.number("read"), cache?.number("write")).filter { it > 0 }.sum().takeIf { it > 0 }
+}
+
+private fun toolEvent(type: String, data: JsonObject): ToolEvent? {
+    val ended = when (type) {
         "session.tool.input.started", "session.tool.called" -> false
         "session.tool.success", "session.tool.failed" -> true
         else -> return null
     }
-    val data = event.getAsJsonObject("data") ?: return null
     return ToolEvent(data.text("sessionID") ?: return null, data.text("id") ?: return null,
         data.text("name"), data["input"]?.takeIf { it.isJsonObject }?.asJsonObject, ended)
 }

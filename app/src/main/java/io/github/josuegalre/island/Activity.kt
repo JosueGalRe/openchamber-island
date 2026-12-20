@@ -8,6 +8,7 @@ internal fun JsonObject.text(key: String) = get(key)?.takeIf {
 }?.asString?.takeIf { it.isNotBlank() }
 
 internal fun JsonObject.objects(key: String) = getAsJsonArray(key)?.map { it.asJsonObject }.orEmpty()
+internal fun JsonObject.obj(key: String) = get(key)?.takeIf { it.isJsonObject }?.asJsonObject
 internal fun JsonObject.number(key: String) = get(key)?.takeIf {
     it.isJsonPrimitive && it.asJsonPrimitive.isNumber
 }?.asString?.toLongOrNull()
@@ -85,7 +86,8 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
 
 data class Turn(val startedAt: Long?, val retrying: Boolean = false)
 
-data class Status(val running: Map<String, Turn>, val pending: List<Ask>, val serverTime: Long?) {
+data class Status(val running: Map<String, Turn>, val pending: List<Ask>, val serverTime: Long?,
+                  val context: Map<String, Long> = emptyMap()) {
     val ids get() = pending.map { it.session }.toSet() + running.keys
 }
 
@@ -113,7 +115,13 @@ fun parseStatus(json: JsonObject): Status {
                 listOf(reviewAsk(id, "", "review", entry)) else emptyList()
         }
     }
-    return Status(running, pending, json.number("serverTime"))
+    val context = buildMap {
+        for ((id, entry) in json.obj("context")?.entrySet().orEmpty()) {
+            val reading = entry.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+            if (reading.text("state") == "measured") reading.number("tokens")?.takeIf { it > 0 }?.let { put(id, it) }
+        }
+    }
+    return Status(running, pending, json.number("serverTime"), context)
 }
 
 data class ResultNotice(val session: String, val message: String, val failed: Boolean, val messageId: String? = null)
@@ -170,6 +178,9 @@ data class Board(
     val turns: Map<String, Turn> = emptyMap(),
     val clockOffset: Long = 0,
     val recent: List<Finished> = emptyList(),
+    val pinned: Session? = null,
+    val models: Map<String, SessionModel> = emptyMap(),
+    val warnings: Map<String, Warning> = emptyMap(),
 ) {
     val active get() = sessions.filter { it.id != result?.session }
     val latest get() = result?.let { notice ->

@@ -173,6 +173,7 @@ class MainActivity : ComponentActivity() {
             Text(if (checking) "Actualizando…" else "Estado del hub", color = Muted, fontSize = 14.sp)
             Surface(shape = RoundedCornerShape(30.dp), color = Color.Black) {
                 IslandPanel(board.copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) },
+                    hub = client, live = false,
                     onStop = { session, start ->
                         try {
                             val current = requireNotNull(client)
@@ -206,7 +207,8 @@ private fun Demo() {
         1 -> Board(sessions, listOf(Ask(pc.id, "b", "form", "¿En qué entorno corro las pruebas?",
             listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
                 Choice("Staging", "staging", stringResource(R.string.demo_staging))), allowCustom = true)))
-        2 -> Board(sessions, turns = mapOf(mac.id to Turn(start), pc.id to Turn(start, retrying = true)))
+        2 -> Board(sessions, turns = mapOf(mac.id to Turn(start), pc.id to Turn(start - 300_000, retrying = true)),
+            warnings = mapOf(pc.id to Warning.QUIET))
         else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -215,7 +217,13 @@ private fun Demo() {
     }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {
         key(index) {
-            IslandPanel(demo, onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 },
+            var pin by remember { mutableStateOf<Session?>(null) }
+            var showRecap by remember { mutableStateOf(index == 2) }
+            val done = Completion("done", stringResource(R.string.demo_done), "succeeded", start)
+            IslandPanel(demo.copy(pinned = pin, models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))),
+                brief = index == 2, onPin = { pin = it }, onDismissRecap = { showRecap = false },
+                recap = if (showRecap) Recap(listOf(done), emptySet()) else null,
+                onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 },
                 onStop = { _, _ -> }, demoChanges = listOf(FileChange("IslandPanel.kt", 18, 5))) { _, _, _ -> }
         }
     }
