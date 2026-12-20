@@ -2,9 +2,11 @@ package io.github.josuegalre.island
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -78,6 +80,7 @@ class Hub(val url: HttpUrl, val token: String) {
         .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
     private val known = mutableMapOf<String, Session>()
     private val nodes = mutableMapOf<String, String>()
+    private var localName: String? = null
 
     private fun request(path: String) = Request.Builder()
         .url(url.newBuilder().addPathSegments(path).build())
@@ -96,7 +99,7 @@ class Hub(val url: HttpUrl, val token: String) {
                     continuation.resumeWith(runCatching {
                         response.use {
                             if (!it.isSuccessful) throw HttpFailure(it.code)
-                            if (directory != null) return@use JsonObject()
+                            if (body != null && directory != null) return@use JsonObject()
                             JsonParser.parseReader(requireNotNull(it.body).charStream()).asJsonObject
                         }
                     })
@@ -135,11 +138,43 @@ class Hub(val url: HttpUrl, val token: String) {
 
     suspend fun status() = parseStatus(json("api/sessions/status"))
 
+    // Bound optional lookups and keep their failures out of the stream's connection state.
+    private suspend fun displayData(path: String, directory: String? = null): JsonObject? = try {
+        withTimeoutOrNull(1_500) { json(path, directory = directory) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    suspend fun resultText(session: Session, notice: ResultNotice): String {
+        val id = notice.messageId ?: return notice.message
+        if (session.id != notice.session || session.directory.isBlank() || '\n' in notice.message) return notice.message
+        val data = displayData("api/session/${session.id}/message/$id", session.directory)?.get("data")
+            ?.takeIf { it.isJsonObject }?.asJsonObject ?: return notice.message
+        if (data.text("id") != id || data.text("type") != "assistant") return notice.message
+        val content = data["content"]?.takeIf { it.isJsonArray }?.asJsonArray ?: return notice.message
+        val text = buildString {
+            for (part in content) {
+                if (!part.isJsonObject || part.asJsonObject.text("type") != "text") continue
+                val value = part.asJsonObject.text("text") ?: continue
+                if (isNotEmpty()) append('\n')
+                append(value.take(4000 - length))
+                if (length == 4000) break
+            }
+        }
+        return restoreLineBreaks(notice.message, text)
+    }
+
     private suspend fun session(id: String): Session {
         val data = json("api/session/$id").getAsJsonObject("data")
         require(data.text("id") == id)
         val dir = data.getAsJsonObject("location")?.text("directory") ?: data.text("directory").orEmpty()
         val node = if (dir.startsWith("/nodes/")) dir.removePrefix("/nodes/").substringBefore('/') else null
+        if (node == null && localName == null) {
+            localName = displayData("api/client-auth/connection/candidates")?.text("label")
+                ?.removeSuffix(".local")?.takeIf { it.isNotBlank() } ?: url.host
+        }
         if (node != null && node !in nodes) {
             try {
                 for (machine in json("api/openchamber/nodes").objects("nodes")) {
@@ -149,7 +184,7 @@ class Hub(val url: HttpUrl, val token: String) {
                 nodes[node] = node
             }
         }
-        return Session(id, data.text("title") ?: id, dir, if (node == null) url.host else nodes[node] ?: node)
+        return Session(id, data.text("title") ?: id, dir, if (node == null) localName ?: url.host else nodes[node] ?: node)
     }
 
     suspend fun board(notice: ResultNotice?): Board {

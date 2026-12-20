@@ -15,7 +15,7 @@ data class Session(val id: String, val title: String, val directory: String, val
     val project get() = directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
 }
 
-data class Choice(val label: String, val value: String)
+data class Choice(val label: String, val value: String, val description: String? = null)
 
 data class Ask(
     val session: String,
@@ -25,6 +25,7 @@ data class Ask(
     val choices: List<Choice>,
     val field: String? = null,
     val source: JsonObject = JsonObject(),
+    val allowCustom: Boolean = false,
 ) {
     val key get() = "$session/$kind/$id"
     val title get() = when (kind) {
@@ -67,10 +68,11 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
         if (field.text("type") != "string" || options.size !in 2..5) return review()
         val choices = options.map {
             val value = it.text("value") ?: return review()
-            Choice(it.text("label") ?: value, value)
+            Choice(it.text("label") ?: value, value, it.text("description"))
         }
         if (choices.distinctBy { it.label }.size != choices.size) return review()
-        return Ask(session, id, kind, question, choices, key, data)
+        val custom = field["custom"]?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean }
+        return Ask(session, id, kind, question, choices, key, data, allowCustom = custom == true)
     }
     return review()
 }
@@ -95,8 +97,26 @@ fun parseStatus(json: JsonObject): Status {
     return Status(running, pending)
 }
 
-data class ResultNotice(val session: String, val message: String, val failed: Boolean)
+data class ResultNotice(val session: String, val message: String, val failed: Boolean, val messageId: String? = null)
 data class Update(val notice: ResultNotice? = null)
+
+private val markdownLink = Regex("""!?\[([^\]]*)]\([^)]*\)""")
+
+// The hub flattens Markdown and may redact or truncate it. Only put whitespace back into the preview.
+internal fun restoreLineBreaks(preview: String, source: String): String {
+    val layout = source.replace(markdownLink, "$1").filter { it.isLetterOrDigit() || it == '\n' }.trimStart('\n')
+    var index = 0
+    return buildString {
+        for (char in preview) {
+            if (char.isLetterOrDigit() && layout.getOrNull(index++) != char) return preview
+            if (char == ' ' && layout.getOrNull(index) == '\n') {
+                val start = index
+                while (layout.getOrNull(index) == '\n') index++
+                append(if (index - start > 1) "\n\n" else "\n")
+            } else append(char)
+        }
+    }
+}
 
 fun parseEvent(data: String): Update? {
     val event = JsonParser.parseString(data).asJsonObject
@@ -108,7 +128,10 @@ fun parseEvent(data: String): Update? {
             val id = info.text("sessionId")?.takeIf(identifier::matches) ?: return Update()
             val kind = info.text("kind")
             if (kind != "ready" && kind != "error") return Update()
-            Update(ResultNotice(id, (info.text("body") ?: info.text("title").orEmpty()).take(500), kind == "error"))
+            val body = info.text("body")
+            val messageId = info.text("messageId")?.takeIf(identifier::matches)
+            Update(ResultNotice(id, (body ?: info.text("title").orEmpty()).take(500), kind == "error",
+                messageId.takeIf { body != null }))
         }
         else -> null
     }
@@ -122,6 +145,12 @@ data class Board(
 ) {
     val active get() = sessions.filter { it.id != result?.session }
     val lead get() = pending.firstOrNull()?.session ?: result?.session ?: active.firstOrNull()?.id
+    val lineEnd: String get() {
+        if (problem != null) return "OpenChamber"
+        val id = lead
+        val session = sessions.find { it.id == id } ?: return "OpenChamber"
+        return session.project.ifBlank { session.machine }.take(80)
+    }
     val summary get() = when {
         problem != null -> problem
         pending.isNotEmpty() -> "${pending.size} por responder"

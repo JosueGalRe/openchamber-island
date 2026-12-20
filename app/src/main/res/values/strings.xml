@@ -8,4 +8,10 @@
     <string name="connect_http">Conectar por HTTP</string>
     <string name="connect">Conectar</string>
     <string name="verifying">Verificando…</string>
+    <string name="other_answer">Otra respuesta en OpenChamber</string>
+    <string name="scroll_up">Subir</string>
+    <string name="scroll_down">Bajar</string>
+    <string name="demo_local">Usá los datos de prueba de esta máquina.</string>
+    <string name="demo_staging">Probá contra el servidor de integración.</string>
+    <string name="demo_result">Ajusté el espacio junto a la cámara.\n\nPasaron las 24 pruebas.</string>
 </resources>

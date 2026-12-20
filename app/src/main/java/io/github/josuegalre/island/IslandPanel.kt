@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -58,12 +59,45 @@ private fun Subject(session: Session) {
 
 @Composable
 private fun Action(label: String, modifier: Modifier = Modifier, accent: Boolean = false,
-                   reject: Boolean = false, onClick: () -> Unit) {
+                   reject: Boolean = false, description: String? = null, onClick: () -> Unit) {
     Button(onClick, modifier.heightIn(min = 48.dp), colors = ButtonDefaults.buttonColors(
         containerColor = if (accent) Orange else Wash,
         contentColor = if (accent) Color.Black else if (reject) Red else Color.White
-    ), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
-        Text(label, fontSize = 15.sp)
+    ), shape = if (description == null) ButtonDefaults.shape else RoundedCornerShape(16.dp),
+        contentPadding = PaddingValues(horizontal = if (description == null) 12.dp else 16.dp, vertical = 8.dp)) {
+        if (description == null) Text(label, fontSize = 15.sp)
+        else Column(Modifier.fillMaxWidth()) {
+            Text(label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(description, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Normal)
+        }
+    }
+}
+
+@Composable
+private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composable ColumnScope.() -> Unit) {
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    fun page(direction: Int) {
+        val step = scroll.viewportSize * 4 / 5
+        scope.launch { scroll.animateScrollTo((scroll.value + direction * step).coerceIn(0, scroll.maxValue)) }
+    }
+    Column(Modifier.fillMaxWidth().background(Color.Black)
+        .background(Brush.verticalGradient(listOf(Color.Black, tint.copy(alpha = .055f))))
+        .padding(bottom = padding)) {
+        Column(Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(scroll)
+            .padding(horizontal = padding).padding(top = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+        // Essentials 23.1 consumes swipes and only forwards taps to the remote surface.
+        if (scroll.viewportSize > 0 && scroll.maxValue > 0) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = padding)) {
+                TextButton({ page(-1) }, Modifier.weight(1f), enabled = scroll.canScrollBackward) {
+                    Text(stringResource(R.string.scroll_up))
+                }
+                TextButton({ page(1) }, Modifier.weight(1f), enabled = scroll.canScrollForward) {
+                    Text(stringResource(R.string.scroll_down))
+                }
+            }
+        }
     }
 }
 
@@ -73,6 +107,7 @@ fun IslandPanel(
     padding: Dp = 16.dp,
     onRefresh: () -> Unit,
     onOpen: (String) -> Unit,
+    loadResult: suspend (Session, ResultNotice) -> String = { _, notice -> notice.message },
     onReply: suspend (Session, Ask, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -120,11 +155,9 @@ fun IslandPanel(
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Orange, onPrimary = Color.Black)) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
-            key(ask?.key, result?.session) {
-                Column(Modifier.fillMaxWidth().heightIn(max = 390.dp).background(Color.Black)
-                    .background(Brush.verticalGradient(listOf(Color.Black, tint.copy(alpha = .055f))))
-                    .verticalScroll(rememberScrollState()).padding(horizontal = padding)
-                    .padding(top = 6.dp, bottom = padding), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            key(ask?.key, result) {
+                val maxHeight = if (ask?.kind == "form") 480.dp else 390.dp
+                PanelBody(maxHeight, padding, tint) {
                     if (feedback != null || sending) {
                         Crossfade(feedback, animationSpec = tween(150), label = "Respuesta") {
                             Text(it ?: "Enviando…", color = if (failed) Red else Green, fontWeight = FontWeight.SemiBold)
@@ -148,7 +181,12 @@ fun IslandPanel(
                         }
                         Subject(session)
                         val command = ask?.kind == "permission" && ask.choices.isNotEmpty()
-                        Text(ask?.description ?: result!!.message,
+                        val message = if (ask != null) ask.description else {
+                            val notice = requireNotNull(result)
+                            val text by produceState(notice.message, session) { value = loadResult(session, notice) }
+                            text
+                        }
+                        Text(message,
                             if (command) Modifier.fillMaxWidth().background(Color(0xFF1C1D1F), RoundedCornerShape(14.dp))
                                 .padding(12.dp) else Modifier,
                             fontSize = if (command) 14.sp else 15.sp,
@@ -161,7 +199,14 @@ fun IslandPanel(
                                 }
                             } else {
                                 ask.choices.forEach { choice ->
-                                    Action(choice.label, Modifier.fillMaxWidth()) { submit(session, ask, choice) }
+                                    Action(choice.label, Modifier.fillMaxWidth(), description = choice.description) {
+                                        submit(session, ask, choice)
+                                    }
+                                }
+                                if (ask.allowCustom) {
+                                    TextButton(onClick = { onOpen(session.id) }, modifier = Modifier.fillMaxWidth()) {
+                                        Text(stringResource(R.string.other_answer))
+                                    }
                                 }
                             }
                         } else Action("Abrir en OpenChamber", Modifier.fillMaxWidth()) { onOpen(session.id) }

@@ -195,9 +195,10 @@ private fun Demo() {
         0 -> Board(sessions, listOf(Ask(mac.id, "a", "permission", "swift test",
             listOf(Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")))))
         1 -> Board(sessions, listOf(Ask(pc.id, "b", "form", "¿En qué entorno corro las pruebas?",
-            listOf(Choice("Local", "local"), Choice("Staging", "staging")))))
+            listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
+                Choice("Staging", "staging", stringResource(R.string.demo_staging))), allowCustom = true)))
         2 -> Board(sessions)
-        else -> Board(sessions, result = ResultNotice(mac.id, "Ajusté el espacio junto a la cámara. Pasaron las 24 pruebas.", false))
+        else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Vista previa · Sin conexión", Modifier.weight(1f), color = Muted, fontSize = 14.sp)

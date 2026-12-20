@@ -9,8 +9,8 @@ android {
     defaultConfig {
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
     }
     val keys = file("${System.getProperty("user.home")}/.android/openchamber-island")
     val releaseKey = if (keys.resolve("release.p12").isFile) signingConfigs.create("island") {

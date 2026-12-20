@@ -37,6 +37,27 @@ class HubTest {
         assertThrows(Incomplete::class.java) { parse("{}") }
     }
 
+    @Test fun lineNamesTheLeadProjectAndHidesItWhenDisconnected() {
+        val local = Session("ses_2", "Login", "C:\\src\\web\\", "aurora")
+        val board = Board(listOf(local, session), result = ResultNotice(session.id, "OK", false))
+        assertEquals("app ui", board.lineEnd)
+        assertEquals("web", board.copy(pending = listOf(parse(status).pending.first().copy(session = local.id))).lineEnd)
+        assertEquals("aurora", Board(listOf(local.copy(directory = "/"))).lineEnd)
+        assertEquals("OpenChamber", board.copy(problem = "Offline").lineEnd)
+    }
+
+    @Test fun optionDetailsAndCustomAnswersDoNotChangeTheReply() {
+        val original = parse(status).pending[1]
+        val question = parse(status.replace("\"options\":", "\"custom\":true,\"options\":")
+            .replace("\"label\":\"Local\"", "\"label\":\"Local\",\"description\":\"En tu máquina\"")).pending[1]
+        assertFalse(original.allowCustom)
+        assertTrue(question.allowCustom)
+        assertEquals("En tu máquina", question.choices.first().description)
+        assertNull(question.choices.last().description)
+        assertEquals(original.answer("dev"), question.answer("dev"))
+        assertThrows(IllegalArgumentException::class.java) { question.answer("other") }
+    }
+
     @Test fun ambiguousOrHeldRequestsHaveNoQuickAnswer() {
         for (unsafe in listOf(
             permission.replace("git status", "git status\\ncat file"),
@@ -91,6 +112,38 @@ class HubTest {
     }
     private fun MockWebServer.next() = requireNotNull(takeRequest(1, TimeUnit.SECONDS))
 
+    @Test fun expandedResultRestoresOnlyTheMatchingPreviewsLineBreaks() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val notice = parseEvent("""{"type":"openchamber:notification","properties":{
+                "kind":"ready","sessionId":"ses_1","messageId":"msg_1","body":"Listo. Cambios: Uno Dos..."}}""")!!.notice!!
+            val detail = """{"data":{"id":"msg_1","type":"assistant","content":[
+                {"type":"reasoning","text":"hidden"},{"type":"text","text":"**Listo.**\n\n[Cambios](https://example.com):"},
+                {"type":"text","text":"- Uno\n- Dos más"}]}}"""
+            server.serve(detail, detail.replace("msg_1", "msg_2"), detail.replace("Listo", "Otro"))
+            assertEquals("Listo.\n\nCambios:\nUno\nDos...", hub.resultText(session, notice))
+            val request = server.next()
+            assertEquals("/api/session/ses_1/message/msg_1", request.path)
+            assertEquals("%2Fnodes%2Faabbccddeeff%2Fapp%20ui", request.getHeader("x-opencode-directory"))
+            repeat(2) { assertEquals(notice.message, hub.resultText(session, notice)) }
+            server.enqueue(MockResponse().setResponseCode(404))
+            assertEquals(notice.message, hub.resultText(session, notice))
+            assertEquals(notice.message, hub.resultText(session, notice.copy(messageId = null)))
+            assertEquals("Ya\nestá", hub.resultText(session, notice.copy(message = "Ya\nestá")))
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test fun localNameFallsBackToAddressWhenUnavailable() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve("""{"complete":true,"sessions":{"ses_1":{"status":"busy"}},"pending":{}}""",
+                """{"data":{"id":"ses_1","directory":"/app"}}""")
+            server.enqueue(MockResponse().setResponseCode(403))
+            assertEquals(hub.url.host, hub.board(null).sessions.single().machine)
+        }
+    }
+
     @Test fun signsInAndRoutesRepliesToTheRightMachine() = runBlocking {
         MockWebServer().use { server ->
             server.serve("""{"clientToken":"oc_client_qa"}""", detail, nodes, status, "true", detail, status, "true")
@@ -138,11 +191,14 @@ class HubTest {
                 assertEquals(Update(), withTimeout(3_000) { hub.events().first() })
                 assertEquals("/api/notifications/stream", server.next().path)
                 if (attempt == 0) {
-                    server.serve(status, detail, nodes, """{"data":{"id":"ses_2","directory":"/app"}}""")
+                    server.serve(status, detail, nodes, """{"data":{"id":"ses_2","directory":"/app"}}""",
+                        """{"label":"aurora.local"}""")
                     val board = hub.board(null)
                     assertEquals(2, board.active.size)
                     assertEquals(session, board.sessions.first())
+                    assertEquals("aurora", board.sessions.last().machine)
                     repeat(4) { server.next() }
+                    assertEquals("/api/client-auth/connection/candidates", server.next().path)
                 } else {
                     server.serve("""{"complete":true,"sessions":{},"pending":{}}""")
                     assertEquals(Board(), hub.board(null))

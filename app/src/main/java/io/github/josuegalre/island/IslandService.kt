@@ -208,12 +208,11 @@ class IslandService : ComposeIslandProviderService() {
             ask != null -> board.pending.size.toString()
             else -> board.active.size.toString()
         }
-        val machine = board.sessions.find { it.id == board.lead }?.machine ?: "OpenChamber"
         val item = IslandItemPayload(
             key = ITEM, priority = 35, priorityOverride = if (ask != null && !failed) 17 else null,
             compactVisible = board.lead != null && board.problem == null,
             compact = listOf(IslandCellPayload("activity", "status", count, IslandTone.NONE)),
-            line = IslandLinePayload(line, machine.take(80), "status", IslandTone.NONE),
+            line = IslandLinePayload(line, board.lineEnd, "status", IslandTone.NONE),
             expanded = IslandExpandedPayload(240, scrollable = true),
         )
         val brief = BriefCardPayload("overview", "OpenChamber", board.summary, "status", IslandTone.NONE,
@@ -246,7 +245,9 @@ class IslandService : ComposeIslandProviderService() {
             .islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } }
             .clip(RoundedCornerShape(radius))
             .padding(top = clearance)) {
-            IslandPanel(board, padding, onRefresh = { refresh() }, onOpen = { id ->
+            IslandPanel(board, padding, onRefresh = { refresh() }, loadResult = { session, notice ->
+                hub?.resultText(session, notice) ?: notice.message
+            }, onOpen = { id ->
                 // Only Essentials can bring our activity to the foreground from a remote surface.
                 MainActivity.pendingSession = id
                 send { it.openApp(itemKey) }
