@@ -1,0 +1,269 @@
+package io.github.josuegalre.island
+
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.os.PowerManager
+import android.os.RemoteException
+import android.os.SystemClock
+import android.view.MotionEvent
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import com.sameerasw.island.sdk.*
+import com.sameerasw.island.sdk.compose.ComposeIslandProviderService
+import com.sameerasw.island.sdk.compose.islandSnapshot
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlin.random.Random
+
+private const val ITEM = "sessions"
+
+class IslandService : ComposeIslandProviderService() {
+    private val main = MainScope()
+    private val connection by lazy { Connection(this) }
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = reconcile(intent.action == Intent.ACTION_SCREEN_OFF)
+    }
+    private val settings = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        stopWatching()
+        reconcile()
+    }
+    private var watch: Job? = null
+    private var board by mutableStateOf(Board())
+    private var hub by mutableStateOf<Hub?>(null)
+    private var refresh: () -> Unit = {}
+    private var lastPeek: String? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ContextCompat.registerReceiver(this, screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        connection.preferences.registerOnSharedPreferenceChangeListener(settings)
+    }
+
+    override fun onAttached(host: IslandHostHandle, info: HostInfo) {
+        main.launch {
+            if (this@IslandService.host === host) {
+                reconcile()
+                publish()
+            }
+        }
+    }
+
+    override fun onHostDetached() {
+        super.onHostDetached()
+        main.launch { stopWatching() }
+    }
+
+    override fun onDestroy() {
+        connection.preferences.unregisterOnSharedPreferenceChangeListener(settings)
+        unregisterReceiver(screen)
+        main.cancel()
+        super.onDestroy()
+    }
+
+    private fun unlocked() = getSystemService(PowerManager::class.java).isInteractive &&
+        !getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    private fun stopWatching() {
+        watch?.cancel()
+        watch = null
+        refresh = {}
+        hub = null
+        board = Board()
+        MainActivity.pendingSession = null
+    }
+
+    private fun reconcile(off: Boolean = false) {
+        if (off || host == null || !unlocked() || !connection.configured) {
+            stopWatching()
+            send { it.publish(IslandPayload()) }
+            return
+        }
+        if (watch?.isActive == true) return
+        watch = main.launch {
+            val client = try {
+                withContext(Dispatchers.IO) { connection.read() } ?: return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                board = Board(problem = "Volvé a conectar el hub.")
+                publish()
+                return@launch
+            }
+            hub = client
+            monitor(client)
+        }
+    }
+
+    private suspend fun monitor(client: Hub) = coroutineScope {
+        val updates = Channel<Unit>(Channel.CONFLATED)
+        var notice: ResultNotice? = null
+        var streamProblem: String? = null
+        var expiry: Job? = null
+        refresh = { updates.trySend(Unit) }
+        launch {
+            var retry = 2_000L
+            while (isActive) {
+                val started = SystemClock.elapsedRealtime()
+                try {
+                    client.events().collect { update ->
+                        streamProblem = null
+                        if (update.notice != null) {
+                            notice = update.notice
+                            expiry?.cancel()
+                            expiry = launch {
+                                delay(20_000)
+                                notice = null
+                                board = board.copy(result = null, sessions = board.active)
+                                publish()
+                            }
+                        }
+                        refresh()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    streamProblem = e.explanation()
+                    board = board.copy(problem = streamProblem)
+                    publish()
+                    if (e is HttpFailure && e.code in listOf(401, 403)) return@launch
+                }
+                if (SystemClock.elapsedRealtime() - started >= 60_000) retry = 2_000L
+                delay(retry + Random.nextLong(500))
+                retry = (retry * 2).coerceAtMost(60_000L)
+            }
+        }
+        var retries = 0
+        for (signal in updates) {
+            delay(180)
+            updates.tryReceive()
+            try {
+                val previousNotice = notice
+                val next = client.board(previousNotice)
+                if (previousNotice != notice) {
+                    refresh()
+                    continue
+                }
+                board = next.copy(problem = streamProblem)
+                retries = 0
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                board = board.copy(problem = e.explanation())
+                if (retries < 3 && (e !is HttpFailure || e.code !in listOf(401, 403))) {
+                    val attempt = ++retries
+                    launch {
+                        delay(2_000L shl attempt)
+                        if (retries == attempt) refresh()
+                    }
+                }
+            }
+            publish()
+        }
+    }
+
+    private fun send(action: (IslandHostHandle) -> Unit) {
+        try {
+            host?.let(action)
+        } catch (_: RemoteException) {
+            stopWatching()
+        }
+    }
+
+    private fun publish() {
+        if (hub == null && board.problem == null || !unlocked()) return
+        val ask = board.pending.firstOrNull()
+        val result = board.result
+        val failed = board.problem != null || (ask == null && result?.failed == true)
+        val icon = when {
+            failed -> R.drawable.failure
+            ask != null -> R.drawable.hand
+            result != null -> R.drawable.success
+            else -> R.drawable.cube
+        }
+        val line = when {
+            failed -> "Error"
+            ask != null -> ask.title
+            result != null -> "Listo"
+            else -> board.summary
+        }
+        val count = when {
+            board.problem != null || (ask == null && result != null) -> null
+            ask != null -> board.pending.size.toString()
+            else -> board.active.size.toString()
+        }
+        val machine = board.sessions.find { it.id == board.lead }?.machine ?: "OpenChamber"
+        val item = IslandItemPayload(
+            key = ITEM, priority = 35, priorityOverride = if (ask != null && !failed) 17 else null,
+            compactVisible = board.lead != null && board.problem == null,
+            compact = listOf(IslandCellPayload("activity", "status", count, IslandTone.NONE)),
+            line = IslandLinePayload(line, machine.take(80), "status", IslandTone.NONE),
+            expanded = IslandExpandedPayload(240, scrollable = true),
+        )
+        val brief = BriefCardPayload("overview", "OpenChamber", board.summary, "status", IslandTone.NONE,
+            onTap = IslandAction(IslandActionType.EXPAND_ITEM, ITEM))
+        val payload = IslandPayload(items = listOf(item), briefCards = listOf(brief))
+        val key = ask?.key ?: result?.let { "${it.session}:${it.message}" }
+        send {
+            it.publish(payload, mapOf("status" to requireNotNull(getDrawable(icon)).toBitmap(72, 72)))
+            if (key != null && key != lastPeek && board.problem == null) it.peek(ITEM, 3_500)
+        }
+        if (board.problem == null) lastPeek = key
+    }
+
+    override fun onSurfaceTouch(itemKey: String, event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) main.launch { send { it.keepAlive(itemKey) } }
+        super.onSurfaceTouch(itemKey, event)
+    }
+
+    @Composable
+    override fun ExpandedContent(itemKey: String) {
+        val info = hostInfoState.value ?: return
+        if (hub == null && board.problem == null) return
+        val density = LocalDensity.current
+        LaunchedEffect(Unit) { refresh() }
+        val clearance = with(density) { info.cameraClearancePx.toDp() }
+        val padding = with(density) { (info.outsetPx + info.expandedPaddingPx).toDp().coerceAtLeast(16.dp) }
+        val radius = with(density) { info.cornerPx.toDp() }
+        Box(Modifier.fillMaxWidth().wrapContentHeight(align = Alignment.Top, unbounded = true)
+            .onSizeChanged { size -> send { it.resize(itemKey, size.height) } }
+            .islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } }
+            .clip(RoundedCornerShape(radius))
+            .padding(top = clearance)) {
+            IslandPanel(board, padding, onRefresh = { refresh() }, onOpen = { id ->
+                // Only Essentials can bring our activity to the foreground from a remote surface.
+                MainActivity.pendingSession = id
+                send { it.openApp(itemKey) }
+                main.launch {
+                    delay(5_000)
+                    if (MainActivity.pendingSession == id) MainActivity.pendingSession = null
+                }
+            }) { session, ask, value ->
+                val current = hub
+                if (current == null || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()
+                send { it.keepAlive(itemKey) }
+                try {
+                    current.reply(session, ask, value) { hub === current && unlocked() && host != null }
+                } finally {
+                    refresh()
+                }
+            }
+        }
+    }
+}

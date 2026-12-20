@@ -1,0 +1,31 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.sameerasw.essentials" />
+        <package android:name="com.openchamber.app" />
+    </queries>
+    <application
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/backup_rules"
+        android:label="@string/app_name"
+        android:icon="@drawable/launcher"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- The SDK checks the calling UID and pinned Essentials signature on Binder calls. -->
+        <service android:name=".IslandService" android:exported="true">
+            <intent-filter>
+                <action android:name="com.sameerasw.island.PROVIDER" />
+            </intent-filter>
+            <meta-data android:name="com.sameerasw.island.provider.label" android:value="@string/app_name" />
+            <meta-data android:name="com.sameerasw.island.provider.description" android:value="@string/provider_description" />
+            <meta-data android:name="com.sameerasw.island.provider.priority" android:value="35" />
+        </service>
+    </application>
+</manifest>

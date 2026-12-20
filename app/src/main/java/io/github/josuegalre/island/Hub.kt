@@ -1,0 +1,145 @@
+package io.github.josuegalre.island
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
+
+class HttpFailure(val code: Int) : IOException("HTTP $code")
+class Changed : Exception()
+
+fun Exception.explanation() = when (this) {
+    is Changed -> "La solicitud cambió o ya se respondió."
+    is Incomplete -> "El hub sigue sincronizando."
+    is HttpFailure -> if (code == 401 || code == 403) "Revisá el acceso al hub." else "El hub respondió HTTP $code."
+    is IOException -> "Sin conexión con el hub."
+    else -> "No se pudo verificar el estado."
+}
+
+fun hubAddress(input: String): HttpUrl {
+    val url = input.trim().toHttpUrl()
+    require(url.isHttps || (BuildConfig.DEBUG && url.host == "10.0.2.2"))
+    require(url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null)
+    return url
+}
+
+private val http = OkHttpClient.Builder()
+    .followRedirects(false).followSslRedirects(false)
+    .callTimeout(15, TimeUnit.SECONDS).build()
+// Let reads replace a stale pooled connection. Never replay a decision or sign-in.
+private val posts = http.newBuilder().retryOnConnectionFailure(false).build()
+private val stream = EventSources.createFactory(http.newBuilder()
+    .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
+
+class Hub(val url: HttpUrl, val token: String) {
+    private val known = mutableMapOf<String, Session>()
+    private val nodes = mutableMapOf<String, String>()
+
+    private fun request(path: String) = Request.Builder()
+        .url(url.newBuilder().addPathSegments(path).build())
+        .apply { if (token.isNotEmpty()) header("Authorization", "Bearer $token") }
+
+    private suspend fun json(path: String, body: JsonObject? = null, directory: String? = null): JsonObject {
+        val builder = request(path).header("Accept", "application/json")
+        if (directory != null) builder.header("x-opencode-directory", URLEncoder.encode(directory, "UTF-8").replace("+", "%20"))
+        if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
+        val call = (if (body == null) http else posts).newCall(builder.build())
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+                override fun onResponse(call: Call, response: Response) {
+                    continuation.resumeWith(runCatching {
+                        response.use {
+                            if (!it.isSuccessful) throw HttpFailure(it.code)
+                            if (directory != null) return@use JsonObject()
+                            JsonParser.parseReader(requireNotNull(it.body).charStream()).asJsonObject
+                        }
+                    })
+                }
+            })
+        }
+    }
+
+    suspend fun login(password: String): Hub {
+        val reply = json("auth/session", JsonObject().apply {
+            addProperty("password", password)
+            addProperty("trustDevice", true)
+            addProperty("issueClientToken", true)
+            addProperty("clientLabel", "OpenChamber Island")
+            addProperty("clientKind", "android")
+        })
+        return Hub(url, requireNotNull(reply.text("clientToken")))
+    }
+
+    fun events() = callbackFlow {
+        val source = stream.newEventSource(request("api/notifications/stream").build(), object : EventSourceListener() {
+            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                try {
+                    parseEvent(data)?.let { if (trySend(it).isFailure) close(IOException()) }
+                } catch (e: Exception) {
+                    close(e)
+                }
+            }
+            override fun onClosed(eventSource: EventSource) { close(IOException()) }
+            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                close(if (response != null && !response.isSuccessful) HttpFailure(response.code) else t ?: IOException())
+            }
+        })
+        awaitClose { source.cancel() }
+    }
+
+    suspend fun status() = parseStatus(json("api/sessions/status"))
+
+    private suspend fun session(id: String): Session {
+        val data = json("api/session/$id").getAsJsonObject("data")
+        require(data.text("id") == id)
+        val dir = data.getAsJsonObject("location")?.text("directory") ?: data.text("directory").orEmpty()
+        val node = if (dir.startsWith("/nodes/")) dir.removePrefix("/nodes/").substringBefore('/') else null
+        if (node != null && node !in nodes) {
+            try {
+                for (machine in json("api/openchamber/nodes").objects("nodes")) {
+                    machine.text("id")?.let { nodes[it] = machine.text("name") ?: it }
+                }
+            } catch (_: IOException) {
+                nodes[node] = node
+            }
+        }
+        return Session(id, data.text("title") ?: id, dir, if (node == null) url.host else nodes[node] ?: node)
+    }
+
+    suspend fun board(notice: ResultNotice?): Board {
+        val state = status()
+        val result = notice?.takeUnless { it.session in state.ids }
+        val ids = state.ids + listOfNotNull(result?.session)
+        known.keys.retainAll(ids)
+        val sessions = ids.map { id ->
+            known[id] ?: try {
+                session(id).also { known[id] = it }
+            } catch (_: IOException) {
+                Session(id, id, "", "Sin identificar")
+            }
+        }
+        return Board(sessions, state.pending, result)
+    }
+
+    suspend fun reply(session: Session, ask: Ask, value: String, stillActive: () -> Boolean) {
+        val body = ask.answer(value)
+        if (session.directory.isBlank() || session.id != ask.session ||
+            session(session.id) != session || status().pending.singleOrNull { it.key == ask.key } != ask ||
+            !stillActive()) throw Changed()
+        json("api/session/${session.id}/${ask.kind}/${ask.id}/reply", body, session.directory)
+    }
+}
