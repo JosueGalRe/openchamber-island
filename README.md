@@ -1,0 +1,39 @@
+# OpenChamber Island
+
+Provider de [Essentials](https://github.com/sameerasw/essentials) para ver y responder sesiones de OpenChamber en Android 11 o posterior. Usa una celda compacta y deja que Essentials distribuya el espacio entre la cámara, la música y los demás indicadores.
+
+<img src="docs/images/compact.png" width="350" alt="Sesiones activas, solicitud pendiente y resultado en la isla compacta">
+<img src="docs/images/permission.png" width="350" alt="Permiso en la isla expandida, con máquina, proyecto, comando y acciones">
+
+## Conectar
+
+1. Instalá Essentials y el APK de OpenChamber Island. La vista previa funciona sin conexión y sus botones son simulados.
+2. Ingresá la URL HTTPS directa del hub y una contraseña de OpenChamber o un client token `oc_client_…`. Si usás contraseña, la app la intercambia por un token en `/auth/session`. El token y la URL se guardan cifrados con una clave de Android Keystore.
+3. Tocá **Abrir Essentials**. Activá **Island** y, en **Island apps**, autorizá **OpenChamber Island**. Essentials comprueba la firma en cada conexión. Si ya personalizaste el orden, podés mover el provider en **Re-order**.
+4. Tocá la isla para ver las sesiones. La mano indica decisiones pendientes. Podés permitir una vez o rechazar un comando `bash` corto de una sola línea, o elegir una opción de una pregunta simple. Para otras solicitudes, instalá la app oficial de OpenChamber y conectala al mismo hub.
+
+**Desconectar** borra el acceso guardado en Android. Para invalidar el token también en el servidor, revocá el cliente en OpenChamber. Si el token vence, desconectá y volvé a conectar.
+
+## Alcance de la v0
+
+- Un hub incluye sus máquinas. No hay conexión separada por máquina, soporte de relay, headers de proxy ni redirecciones.
+- Mientras Essentials mantiene el provider vinculado y el teléfono está desbloqueado, `/api/notifications/stream` avisa de cambios. Al conectar, recibir eventos o abrir la isla, se consulta `/api/sessions/status`. La app de configuración muestra una consulta puntual con **Actualizar**.
+- Al apagar la pantalla o perder el host, se cierra el stream. Al desbloquear, se recupera el estado. No hay polling periódico ni foreground service. Las notificaciones con la pantalla apagada dependen de la app oficial y su configuración de push.
+- Un permiso puede cambiar sin que el servidor emita un aviso. Antes de responder se verifican de nuevo la sesión, el directorio y la solicitud completa. Si el estado está incompleto o cambió, no se envía la respuesta.
+- Los avisos de éxito y error dependen de lo que emita el hub. El último resultado dura 20 segundos. Brief muestra un resumen; las cuotas y el consumo de tokens quedan fuera de esta versión.
+
+## Compilar
+
+Con Android SDK 37, `ANDROID_HOME` y JDK 25:
+
+```sh
+./gradlew :app:test :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease
+```
+
+Los APK quedan en `app/build/outputs/apk/`. Debug permite HTTP únicamente al host del emulador (`10.0.2.2`). Release usa HTTPS y se firma si existen `~/.android/openchamber-island/release.p12` (alias `island`) y `storepass` en esa carpeta. Conservá ambos archivos privados y respaldados para actualizar sin cambiar la firma. Sin ellos se genera un APK release sin firmar.
+
+`vendor/essentials` contiene las fuentes de `island-sdk` e `island-sdk-compose` y las reglas de R8 de [Essentials 9917a4e](https://github.com/sameerasw/essentials/tree/9917a4e07d99f36959a194caee38ca9053889ab1). La [licencia MIT](app/src/main/assets/essentials-LICENSE.txt) también se incluye en el APK.
+
+## Verificación
+
+Capturas de Android 17 arm64 con Essentials 23.1 y datos sintéticos. En el emulador se probó la vinculación, la actualización por SSE, las dos acciones de permiso, una pregunta, una solicitud ya resuelta desde otro cliente y la suspensión al apagar la pantalla. Falta medir consumo y verificar la distribución con Duo y Apple Music en hardware.
