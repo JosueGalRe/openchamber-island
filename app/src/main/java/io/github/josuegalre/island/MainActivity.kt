@@ -172,7 +172,15 @@ class MainActivity : ComponentActivity() {
             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Abrir Essentials") }
             Text(if (checking) "Actualizando…" else "Estado del hub", color = Muted, fontSize = 14.sp)
             Surface(shape = RoundedCornerShape(30.dp), color = Color.Black) {
-                IslandPanel(board.copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) }) { session, ask, value ->
+                IslandPanel(board.copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) },
+                    onStop = { session, start ->
+                        try {
+                            val current = requireNotNull(client)
+                            current.interrupt(session, start) { client === current && hasWindowFocus() }
+                        } finally {
+                            revision++
+                        }
+                    }) { session, ask, value ->
                     try {
                         val current = requireNotNull(client)
                         current.reply(session, ask, value) { client === current && hasWindowFocus() }
@@ -191,13 +199,14 @@ private fun Demo() {
     val mac = Session("demo", "Ajustar la isla compacta", "/openchamber-droplet", "aurora")
     val pc = Session("test", "Validar el login", "/web", "SV5")
     val sessions = listOf(mac, pc)
+    val start = remember { System.currentTimeMillis() - 83_000 }
     val demo = when (index) {
         0 -> Board(sessions, listOf(Ask(mac.id, "a", "permission", "swift test",
             listOf(Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")))))
         1 -> Board(sessions, listOf(Ask(pc.id, "b", "form", "¿En qué entorno corro las pruebas?",
             listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
                 Choice("Staging", "staging", stringResource(R.string.demo_staging))), allowCustom = true)))
-        2 -> Board(sessions)
+        2 -> Board(sessions, turns = mapOf(mac.id to Turn(start), pc.id to Turn(start, retrying = true)))
         else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -206,7 +215,8 @@ private fun Demo() {
     }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {
         key(index) {
-            IslandPanel(demo, onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 }) { _, _, _ -> }
+            IslandPanel(demo, onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 },
+                onStop = { _, _ -> }, demoChanges = listOf(FileChange("IslandPanel.kt", 18, 5))) { _, _, _ -> }
         }
     }
 }

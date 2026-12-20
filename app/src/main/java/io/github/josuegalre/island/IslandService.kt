@@ -54,6 +54,8 @@ class IslandService : ComposeIslandProviderService() {
     private var hub by mutableStateOf<Hub?>(null)
     private var refresh: () -> Unit = {}
     private var lastPeek: String? = null
+    private val briefSummary get() = if (board.lead == null && board.problem == null && board.recent.isNotEmpty())
+        getString(R.string.recent_count, board.recent.size) else board.summary
 
     override fun onCreate() {
         super.onCreate()
@@ -123,6 +125,7 @@ class IslandService : ComposeIslandProviderService() {
     private suspend fun monitor(client: Hub) = coroutineScope {
         val updates = Channel<Unit>(Channel.CONFLATED)
         var notice: ResultNotice? = null
+        var history = emptyList<ResultNotice>()
         var streamProblem: String? = null
         var expiry: Job? = null
         refresh = { updates.trySend(Unit) }
@@ -134,6 +137,7 @@ class IslandService : ComposeIslandProviderService() {
                     client.events().collect { update ->
                         streamProblem = null
                         if (update.notice != null) {
+                            history = history.record(update.notice)
                             notice = update.notice
                             expiry?.cancel()
                             expiry = launch {
@@ -164,8 +168,9 @@ class IslandService : ComposeIslandProviderService() {
             updates.tryReceive()
             try {
                 val previousNotice = notice
-                val next = client.board(previousNotice)
-                if (previousNotice != notice) {
+                val previousHistory = history
+                val next = client.board(previousNotice, previousHistory)
+                if (previousNotice != notice || previousHistory != history) {
                     refresh()
                     continue
                 }
@@ -217,7 +222,7 @@ class IslandService : ComposeIslandProviderService() {
             line = IslandLinePayload(line, board.lineEnd, "status", IslandTone.NONE),
             expanded = IslandExpandedPayload(240, scrollable = true),
         )
-        val brief = BriefCardPayload("overview", getString(R.string.brief_short_title), board.summary, "status",
+        val brief = BriefCardPayload("overview", getString(R.string.brief_short_title), briefSummary, "status",
             IslandTone.NONE, pageHeightDp = 240, drawsContent = true)
         val payload = IslandPayload(items = listOf(item), briefCards = listOf(brief))
         val key = ask?.key ?: result?.let { "${it.session}:${it.message}" }
@@ -238,7 +243,7 @@ class IslandService : ComposeIslandProviderService() {
         val info = hostInfoState.value ?: return
         if (hub == null && board.problem == null) return
         if (IslandSurfaceKey.isCard(itemKey)) {
-            BriefCard(board.statusIcon, board.summary, IslandSurfaceKey.cardShape(itemKey) == IslandCardShape.SQUARE,
+            BriefCard(board.statusIcon, briefSummary, IslandSurfaceKey.cardShape(itemKey) == IslandCardShape.SQUARE,
                 Modifier.fillMaxSize().islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } })
             return
         }
@@ -252,24 +257,34 @@ class IslandService : ComposeIslandProviderService() {
             .islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } }
             .clip(RoundedCornerShape(radius))
             .padding(top = clearance)) {
-            IslandPanel(board, padding, onRefresh = { refresh() }, loadResult = { session, notice ->
-                hub?.resultText(session, notice) ?: notice.message
-            }, onOpen = { id ->
-                // Only Essentials can bring our activity to the foreground from a remote surface.
-                MainActivity.pendingSession = id
-                send { it.openApp(itemKey) }
-                main.launch {
-                    delay(5_000)
-                    if (MainActivity.pendingSession == id) MainActivity.pendingSession = null
-                }
-            }) { session, ask, value ->
-                val current = hub
-                if (current == null || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()
-                send { it.keepAlive(itemKey) }
-                try {
-                    current.reply(session, ask, value) { hub === current && unlocked() && host != null }
-                } finally {
-                    refresh()
+            val current = hub
+            key(current) {
+                IslandPanel(board, padding, onRefresh = { refresh() }, hub = current, onStop = { session, start ->
+                    send { it.keepAlive(itemKey) }
+                    try {
+                        requireNotNull(current).interrupt(session, start) {
+                            hub === current && unlocked() && host != null && board.problem == null &&
+                                board.turns[session.id]?.startedAt == start
+                        }
+                    } finally {
+                        refresh()
+                    }
+                }, onOpen = { id ->
+                    // Only Essentials can bring our activity to the foreground from a remote surface.
+                    MainActivity.pendingSession = id
+                    send { it.openApp(itemKey) }
+                    main.launch {
+                        delay(5_000)
+                        if (MainActivity.pendingSession == id) MainActivity.pendingSession = null
+                    }
+                }) { session, ask, value ->
+                    if (current == null || hub !== current || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()
+                    send { it.keepAlive(itemKey) }
+                    try {
+                        current.reply(session, ask, value) { hub === current && unlocked() && host != null }
+                    } finally {
+                        refresh()
+                    }
                 }
             }
         }

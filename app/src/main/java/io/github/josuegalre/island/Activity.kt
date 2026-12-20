@@ -8,7 +8,10 @@ internal fun JsonObject.text(key: String) = get(key)?.takeIf {
 }?.asString?.takeIf { it.isNotBlank() }
 
 internal fun JsonObject.objects(key: String) = getAsJsonArray(key)?.map { it.asJsonObject }.orEmpty()
-private val identifier = Regex("[a-zA-Z0-9_-]{1,160}")
+internal fun JsonObject.number(key: String) = get(key)?.takeIf {
+    it.isJsonPrimitive && it.asJsonPrimitive.isNumber
+}?.asString?.toLongOrNull()
+internal val identifier = Regex("[a-zA-Z0-9_-]{1,160}")
 private val unsafe = Regex("[\\p{Cc}\\p{Cf}]")
 
 data class Session(val id: String, val title: String, val directory: String, val machine: String) {
@@ -43,10 +46,13 @@ data class Ask(
     }
 }
 
+private fun reviewAsk(session: String, id: String, kind: String, data: JsonObject) =
+    Ask(session, id, kind, "Abrí la sesión para revisar la solicitud.", emptyList(), source = data)
+
 private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
     val id = data.text("id")?.takeIf(identifier::matches) ?: return null
     if (data.text("sessionID") != session) return null
-    fun review() = Ask(session, id, kind, "Abrí la sesión para revisar la solicitud.", emptyList(), source = data)
+    fun review() = reviewAsk(session, id, kind, data)
     if (kind == "permission") {
         val action = data.text("action") ?: return review()
         val resource = data.getAsJsonArray("resources")?.singleOrNull()
@@ -77,27 +83,46 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
     return review()
 }
 
-data class Status(val running: Set<String>, val pending: List<Ask>) {
-    val ids get() = pending.map { it.session }.toSet() + running
+data class Turn(val startedAt: Long?, val retrying: Boolean = false)
+
+data class Status(val running: Map<String, Turn>, val pending: List<Ask>, val serverTime: Long?) {
+    val ids get() = pending.map { it.session }.toSet() + running.keys
 }
 
 class Incomplete : Exception()
 
 fun parseStatus(json: JsonObject): Status {
-    if (json["complete"]?.asBoolean != true) throw Incomplete()
-    val running = json.getAsJsonObject("sessions").entrySet().filter { (id, state) ->
-        identifier.matches(id) && state.asJsonObject.text("status") in setOf("busy", "retry")
-    }.map { it.key }.toSet()
-    val pending = json.getAsJsonObject("pending").entrySet().flatMap { (id, value) ->
-        if (!identifier.matches(id)) return@flatMap emptyList()
-        listOf("permission", "form", "page").flatMap { kind ->
-            value.asJsonObject.objects("${kind}s").mapNotNull { parseAsk(id, kind, it) }
+    if (json["complete"]?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean } != true) throw Incomplete()
+    val running = buildMap {
+        for ((id, value) in json.getAsJsonObject("sessions").entrySet()) {
+            val state = value.asJsonObject
+            val status = state.text("status")
+            if (identifier.matches(id) && (status == "busy" || status == "retry")) {
+                put(id, Turn(state.number("turnStartedAt")?.takeIf { it > 0 }, status == "retry"))
+            }
         }
     }
-    return Status(running, pending)
+    val pending = json.getAsJsonObject("pending").entrySet().flatMap { (id, value) ->
+        if (!identifier.matches(id)) return@flatMap emptyList()
+        val entry = value.asJsonObject
+        listOf("permission", "form", "page").flatMap { kind ->
+            entry.objects("${kind}s").mapNotNull { parseAsk(id, kind, it) }
+        }.ifEmpty {
+            // An unreadable request still blocks interrupting this session.
+            if (entry.entrySet().any { !it.value.isJsonArray || it.value.asJsonArray.size() > 0 })
+                listOf(reviewAsk(id, "", "review", entry)) else emptyList()
+        }
+    }
+    return Status(running, pending, json.number("serverTime"))
 }
 
 data class ResultNotice(val session: String, val message: String, val failed: Boolean, val messageId: String? = null)
+data class Finished(val session: Session, val notice: ResultNotice)
+data class FileChange(val path: String, val additions: Int, val deletions: Int)
+
+internal fun List<ResultNotice>.record(notice: ResultNotice) =
+    (listOf(notice) + filterNot { it.session == notice.session }).take(10)
+
 data class Update(val notice: ResultNotice? = null)
 
 private val markdownLink = Regex("""!?\[([^\]]*)]\([^)]*\)""")
@@ -142,8 +167,14 @@ data class Board(
     val pending: List<Ask> = emptyList(),
     val result: ResultNotice? = null,
     val problem: String? = null,
+    val turns: Map<String, Turn> = emptyMap(),
+    val clockOffset: Long = 0,
+    val recent: List<Finished> = emptyList(),
 ) {
     val active get() = sessions.filter { it.id != result?.session }
+    val latest get() = result?.let { notice ->
+        sessions.find { it.id == notice.session }?.let { Finished(it, notice) }
+    }
     val lead get() = pending.firstOrNull()?.session ?: result?.session ?: active.firstOrNull()?.id
     val lineEnd: String get() {
         if (problem != null) return "OpenChamber"

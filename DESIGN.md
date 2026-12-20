@@ -20,6 +20,13 @@
    Stack the option label and its 13sp secondary description inside one target.
    Offer a text action to open the session for custom answers when allowed.
    Keep paragraph breaks in the result without revealing more than the preview.
+   In the list, keep the session title and machine above one line of live
+   activity. Align elapsed time to the right. A separate red Detener action
+   opens a confirmation with the project, machine, session and Cancelar.
+   Keep that turn fixed until the user leaves. Never interrupt from a row tap.
+   Put Recientes below active sessions. Use the existing success and failure
+   symbols. Opening a result pins it; its change count opens a scrollable list
+   of paths with additions and deletions. Keep navigation outside live labels.
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options
@@ -32,6 +39,7 @@
    Keep the card transparent and scroll only inside the opened panel.
 7. **Motion.** The host animates its shell. Crossfade local feedback in 150ms with
    system motion scale. No looping effects. Keep the selected decision stable.
+   Crossfade activity in place. Update elapsed time only in the open list.
 8. **Accessibility.** 48dp minimum action height, text labels, named icon actions,
    font scaling and vertical overflow. Show only generic text during connection
    loss. Clear the provider on screen lock. Hardware cutout and host settings vary.

@@ -16,4 +16,29 @@
     <string name="demo_local">Usá los datos de prueba de esta máquina.</string>
     <string name="demo_staging">Probá contra el servidor de integración.</string>
     <string name="demo_result">Ajusté el espacio junto a la cámara.\n\nPasaron las 24 pruebas.</string>
+    <string name="session_in_progress">En curso</string>
+    <string name="retrying">Reintentando</string>
+    <string name="running_command">Ejecutando %1$s</string>
+    <string name="reading_file">Leyendo %1$s</string>
+    <string name="editing_file">Editando %1$s</string>
+    <string name="editing_files">Editando archivos</string>
+    <string name="working_with">Usando %1$s</string>
+    <string name="recent">Recientes</string>
+    <string name="recent_count">Recientes · %1$d</string>
+    <string name="stop">Detener</string>
+    <string name="confirm_stop">¿Detener esta sesión?</string>
+    <string name="stop_explanation">Se interrumpe el turno en %1$s. Se conservan los cambios que ya hizo.</string>
+    <string name="cancel">Cancelar</string>
+    <string name="stopped">Sesión detenida</string>
+    <string name="turn_changed">El turno cambió o ya terminó.</string>
+    <string name="stop_unknown">No se pudo confirmar la interrupción. Revisá la sesión en OpenChamber.</string>
+    <plurals name="files_changed">
+        <item quantity="one">%1$d archivo · +%2$d −%3$d</item>
+        <item quantity="other">%1$d archivos · +%2$d −%3$d</item>
+    </plurals>
+    <string name="file_delta">+%1$d −%2$d</string>
+    <string name="no_changes">Sin cambios en archivos</string>
+    <string name="open_session">Abrir en OpenChamber</string>
+    <string name="view_sessions">Ver sesiones</string>
+    <string name="refresh">Actualizar</string>
 </resources>

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -31,7 +32,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 
 val Orange = Color(0xFFFFAE58)
@@ -129,74 +136,222 @@ private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composa
     }
 }
 
+private data class Stop(val session: Session, val startedAt: Long)
+
+@Composable
+private fun activityLabel(tool: Tool?, retrying: Boolean): String {
+    if (retrying) return stringResource(R.string.retrying)
+    if (tool == null) return stringResource(R.string.session_in_progress)
+    val target = tool.target
+    return when {
+        target.isNullOrBlank() && (tool.name == "patch" || tool.name == "apply_patch") -> stringResource(R.string.editing_files)
+        target.isNullOrBlank() -> stringResource(R.string.working_with, tool.name)
+        tool.name == "bash" || tool.name == "shell" -> stringResource(R.string.running_command, target)
+        tool.name == "read" -> stringResource(R.string.reading_file, target)
+        else -> stringResource(R.string.editing_file, target)
+    }
+}
+
+@Composable
+private fun Elapsed(start: Long, offset: Long) {
+    val owner = LocalLifecycleOwner.current
+    val seconds by produceState(0L, owner, start, offset) {
+        owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val elapsed = (System.currentTimeMillis() + offset - start).coerceAtLeast(0)
+                value = elapsed / 1000
+                delay(1000 - elapsed % 1000)
+            }
+        }
+    }
+    Text("${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}",
+        color = Muted, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+}
+
+@Composable
+private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: (String) -> Unit,
+                        onAsk: (Ask) -> Unit, onResult: (Finished) -> Unit, onStop: ((Stop) -> Unit)?) {
+    val running = board.active.filter { session ->
+        session.directory.isNotBlank() && board.pending.none { it.session == session.id }
+    }
+    var revision by remember { mutableIntStateOf(0) }
+    val tools by produceState(emptyMap<String, Tool?>(), hub, running, board.turns, revision) {
+        value = emptyMap()
+        if (hub != null && running.isNotEmpty()) {
+            hub.tools(running).conflate().catch { emit(emptyMap()) }.collect { value = it }
+            value = emptyMap()
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(board.summary, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
+    }
+    for (entry in board.active) {
+        val requests = board.pending.filter { it.session == entry.id }
+        for (request in requests.ifEmpty { listOf(null) }) {
+            val turn = board.turns[entry.id]
+            val start = turn?.startedAt?.takeIf { request == null }
+            key(entry.id, request?.key) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).clickable {
+                        if (request != null) onAsk(request) else onOpen(entry.id)
+                    }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Image(painterResource(if (request != null) R.drawable.hand else R.drawable.cube),
+                            null, Modifier.size(21.dp))
+                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                            Text(entry.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            if (request != null) Text("${entry.machine} · ${request.title}", color = Orange, fontSize = 13.sp)
+                            else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(entry.machine, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                    if (start != null) Elapsed(start, board.clockOffset)
+                                }
+                                Crossfade(activityLabel(tools[entry.id], turn?.retrying == true),
+                                    animationSpec = tween(150), label = "Actividad") {
+                                    Text(it, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                    if (start != null && entry.directory.isNotBlank() && onStop != null) {
+                        TextButton(onClick = { onStop(Stop(entry, start)) }) {
+                            Text(stringResource(R.string.stop), color = Red)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    val recent = board.recent.ifEmpty { listOfNotNull(board.latest) }
+    if (recent.isNotEmpty()) Text(stringResource(R.string.recent), color = Muted, fontSize = 13.sp)
+    for (item in recent) {
+        val notice = item.notice
+        Row(Modifier.fillMaxWidth().clickable { onResult(item) }.heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Image(painterResource(if (notice.failed) R.drawable.failure else R.drawable.success), null, Modifier.size(21.dp))
+            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                Text(item.session.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("${item.session.machine} · ${notice.message}", color = if (notice.failed) Red else Muted,
+                    fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Changes(files: List<FileChange>) {
+    val added = files.sumOf { it.additions.toLong() }
+    val removed = files.sumOf { it.deletions.toLong() }
+    val label = pluralStringResource(R.plurals.files_changed, files.size, files.size, added, removed)
+    var expanded by remember { mutableStateOf(false) }
+    Action(label, Modifier.fillMaxWidth()) { expanded = !expanded }
+    if (expanded) {
+        for (file in files) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(file.path, Modifier.weight(1f), fontSize = 13.sp)
+                Text(stringResource(R.string.file_delta, file.additions, file.deletions),
+                    color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
+    }
+}
+
 @Composable
 fun IslandPanel(
     board: Board,
     padding: Dp = 16.dp,
     onRefresh: () -> Unit,
     onOpen: (String) -> Unit,
-    loadResult: suspend (Session, ResultNotice) -> String = { _, notice -> notice.message },
+    hub: Hub? = null,
+    onStop: (suspend (Session, Long) -> Unit)? = null,
+    demoChanges: List<FileChange>? = null,
     onReply: suspend (Session, Ask, String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val turnChanged = stringResource(R.string.turn_changed)
+    val stopUnknown = stringResource(R.string.stop_unknown)
     // Keep one request pinned: an incoming event must never replace a button under a finger.
     var selected by remember { mutableStateOf(board.pending.firstOrNull()) }
-    var showResult by remember { mutableStateOf(selected == null && board.result != null) }
+    var finished by remember { mutableStateOf(board.latest.takeIf { selected == null }) }
+    var stopping by remember { mutableStateOf<Stop?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val ask = selected
-    val result = board.result?.takeIf { showResult && ask == null }
-    val session = board.sessions.find { it.id == (ask?.session ?: result?.session) }
+    val result = finished?.notice
+    val stop = stopping
+    val session = finished?.session ?: board.sessions.find { it.id == ask?.session }
     val tint = when {
-        board.problem != null || result?.failed == true -> Red
+        board.problem != null || result?.failed == true || stop != null -> Red
         ask != null -> Orange
         result != null -> Green
         else -> Color.White
     }
     fun list() {
         selected = null
-        showResult = false
+        finished = null
+        stopping = null
         feedback = null
         failed = false
     }
-    fun submit(session: Session, ask: Ask, choice: Choice) {
+    fun submit(action: suspend () -> String) {
         if (sending || feedback != null) return
         sending = true
         scope.launch {
             try {
-                onReply(session, ask, choice.value)
-                feedback = when {
-                    ask.kind == "form" -> "Respuesta: ${choice.label}"
-                    choice.value == "once" -> "Permitido una vez"
-                    else -> "Permiso rechazado"
-                }
+                feedback = action()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 failed = true
-                feedback = e.explanation()
+                feedback = when {
+                    e is TurnChanged -> turnChanged
+                    stop != null -> stopUnknown
+                    else -> e.explanation()
+                }
             } finally {
                 sending = false
             }
         }
     }
+    fun answer(session: Session, ask: Ask, choice: Choice) = submit {
+        onReply(session, ask, choice.value)
+        when {
+            ask.kind == "form" -> "Respuesta: ${choice.label}"
+            choice.value == "once" -> "Permitido una vez"
+            else -> "Permiso rechazado"
+        }
+    }
     MaterialTheme(colorScheme = darkColorScheme(primary = Orange, onPrimary = Color.Black)) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
-            key(ask?.key, result) {
+            key(ask?.key, finished, stop) {
                 val maxHeight = if (ask?.kind == "form") 480.dp else 390.dp
                 PanelBody(maxHeight, padding, tint) {
-                    if (feedback != null || sending) {
+                    if (board.problem != null) {
+                        Text(board.problem, color = Red)
+                        Action(stringResource(R.string.refresh), Modifier.fillMaxWidth(), onClick = onRefresh)
+                    } else if (feedback != null || sending) {
                         Crossfade(feedback, animationSpec = tween(150), label = "Respuesta") {
                             Text(it ?: "Enviando…", color = if (failed) Red else Green, fontWeight = FontWeight.SemiBold)
                         }
-                        if (!sending) Action("Ver sesiones", Modifier.fillMaxWidth(), onClick = ::list)
-                    } else if (board.problem != null) {
-                        Text(board.problem, color = Red)
-                        Action("Actualizar", Modifier.fillMaxWidth(), onClick = onRefresh)
+                        if (!sending) Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
+                    } else if (stop != null && onStop != null) {
+                        val stopped = stringResource(R.string.stopped)
+                        Text(stringResource(R.string.confirm_stop), fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Subject(stop.session)
+                        Text(stringResource(R.string.stop_explanation, stop.session.machine), color = Muted, fontSize = 15.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Action(stringResource(R.string.cancel), Modifier.weight(1f), onClick = ::list)
+                            Action(stringResource(R.string.stop), Modifier.weight(1f), reject = true) {
+                                submit {
+                                    onStop(stop.session, stop.startedAt)
+                                    stopped
+                                }
+                            }
+                        }
                     } else if (ask != null && (ask !in board.pending || session == null)) {
                         Text("La solicitud ya no está disponible.", color = Muted)
-                        Action("Ver sesiones", Modifier.fillMaxWidth(), onClick = ::list)
+                        Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
                     } else if (session != null && (ask != null || result != null)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val icon = if (ask != null) R.drawable.hand else if (result?.failed == true) R.drawable.failure else R.drawable.success
@@ -211,7 +366,9 @@ fun IslandPanel(
                         val command = ask?.kind == "permission" && ask.choices.isNotEmpty()
                         val message = if (ask != null) ask.description else {
                             val notice = requireNotNull(result)
-                            val text by produceState(notice.message, session) { value = loadResult(session, notice) }
+                            val text by produceState(notice.message, session) {
+                                value = hub?.resultText(session, notice) ?: notice.message
+                            }
                             text
                         }
                         Text(message,
@@ -222,13 +379,13 @@ fun IslandPanel(
                         if (ask != null && ask.choices.isNotEmpty() && session.directory.isNotBlank()) {
                             if (ask.kind == "permission") {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Action("Rechazar", Modifier.weight(1f), reject = true) { submit(session, ask, ask.choices.first()) }
-                                    Action("Permitir una vez", Modifier.weight(1.55f), accent = true) { submit(session, ask, ask.choices.last()) }
+                                    Action("Rechazar", Modifier.weight(1f), reject = true) { answer(session, ask, ask.choices.first()) }
+                                    Action("Permitir una vez", Modifier.weight(1.55f), accent = true) { answer(session, ask, ask.choices.last()) }
                                 }
                             } else {
                                 ask.choices.forEach { choice ->
                                     Action(choice.label, Modifier.fillMaxWidth(), description = choice.description) {
-                                        submit(session, ask, choice)
+                                        answer(session, ask, choice)
                                     }
                                 }
                                 if (ask.allowCustom) {
@@ -237,40 +394,24 @@ fun IslandPanel(
                                     }
                                 }
                             }
-                        } else Action("Abrir en OpenChamber", Modifier.fillMaxWidth()) { onOpen(session.id) }
-                        if (board.active.size > 1 || board.pending.size > 1 || result != null) {
-                            TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) { Text("Ver sesiones", color = Muted) }
-                        }
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(board.summary, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                            TextButton(onClick = onRefresh) { Text("Actualizar", color = Muted) }
-                        }
-                        for (entry in board.sessions) {
-                            val requests = board.pending.filter { it.session == entry.id }
-                            for (request in requests.ifEmpty { listOf(null) }) {
-                                val done = board.result?.session == entry.id
-                                val label = request?.title ?: when {
-                                    !done -> "En curso"
-                                    board.result?.failed == true -> "Error"
-                                    else -> "Listo"
-                                }
-                                Row(Modifier.fillMaxWidth().clickable {
-                                    when {
-                                        request != null -> selected = request
-                                        done -> showResult = true
-                                        else -> onOpen(entry.id)
-                                    }
-                                }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Image(painterResource(if (request != null) R.drawable.hand else R.drawable.cube),
-                                        null, Modifier.size(21.dp))
-                                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                                        Text(entry.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("${entry.machine} · $label", color = if (request != null) Orange else Muted, fontSize = 13.sp)
-                                    }
-                                }
+                        } else Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.id) }
+                        if (board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
+                            TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.view_sessions), color = Muted)
                             }
                         }
+                        if (result != null) {
+                            val files by produceState(demoChanges, session) {
+                                if (hub != null) value = hub.changes(session, result)
+                            }
+                            files?.let {
+                                if (it.isEmpty()) Text(stringResource(R.string.no_changes), color = Muted, fontSize = 13.sp)
+                                else Changes(it)
+                            }
+                        }
+                    } else {
+                        SessionList(board, hub, onRefresh, onOpen, { selected = it }, { finished = it },
+                            if (onStop == null) null else { target -> stopping = target })
                     }
                 }
             }

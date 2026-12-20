@@ -4,6 +4,9 @@ import com.google.gson.JsonParser
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
@@ -21,6 +24,8 @@ class HubTest {
     private val detail = """{"data":{"id":"ses_1","title":"Build","location":{"directory":"/nodes/aabbccddeeff/app ui"}}}"""
     private val nodes = """{"nodes":[{"id":"aabbccddeeff","name":"QA"}]}"""
     private val session = Session("ses_1", "Build", "/nodes/aabbccddeeff/app ui", "QA")
+    private val busy = """{"complete":true,"serverTime":81000,"sessions":{
+        "ses_1":{"status":"busy","turnStartedAt":5000}},"pending":{}}"""
     private fun parse(body: String) = parseStatus(JsonParser.parseString(body).asJsonObject)
 
     @Test fun snapshotKeepsAllDecisionsWithoutDoubleCountingSessions() {
@@ -111,6 +116,188 @@ class HubTest {
         bodies.forEach { enqueue(MockResponse().setBody(it)) }
     }
     private fun MockWebServer.next() = requireNotNull(takeRequest(1, TimeUnit.SECONDS))
+
+    @Test fun tracksServerTimeAndRecentResultsWithoutKeepingTheCompactCellAlive() = runBlocking {
+        val state = parse(busy.replace("busy", "retry"))
+        assertEquals(Turn(5000, true), state.running[session.id])
+        assertEquals(81000L, state.serverTime)
+        assertNull(parse(busy.replace("5000", "\"5000\"")).running[session.id]?.startedAt)
+        val history = (1..12).fold(emptyList<ResultNotice>()) { list, i ->
+            list.record(ResultNotice("ses_$i", "ok", false))
+        }.record(ResultNotice("ses_8", "error", true))
+        assertEquals(10, history.size)
+        assertTrue(history.first().failed)
+        assertEquals(1, history.count { it.session == "ses_8" })
+        assertEquals("ses_3", history.last().session)
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val result = ResultNotice(session.id, "Listo", false)
+            server.serve(busy, detail, nodes, busy.replace("busy", "idle"))
+            val active = hub.board(result, listOf(result))
+            assertEquals(listOf(session), active.active)
+            assertNull(active.result)
+            assertTrue(System.currentTimeMillis() + active.clockOffset in 81000..84000)
+            val expired = hub.board(null, listOf(result))
+            assertNull(expired.lead)
+            assertEquals(listOf(Finished(session, result)), expired.recent)
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test fun toolEventsPairInputsWithNamesAndRestoreParallelCalls() {
+        val message = JsonParser.parseString("""{"type":"assistant","content":[
+            {"type":"tool","id":"old","name":"read","state":{"status":"completed"}},
+            {"type":"tool","id":"a","name":"bash","state":{"status":"running","input":{"command":"pnpm test"}}}]}""")
+        val initial = runningTools(message.asJsonObject)
+        assertEquals(listOf(Tool("a", "bash", "pnpm test")), initial)
+        fun event(type: String, fields: String) = toolEvent("""{"type":"event","payload":{
+            "type":"session.tool.$type","data":{"sessionID":"ses_1","id":"b",$fields}}}""")
+        assertNull(event("input.delta", """"delta":"ignore""""))
+        val started = initial.applyEvent(event("input.started", """"name":"edit"""")!!)
+        val called = started.applyEvent(event("called", """"input":{"filePath":"C:\\src\\Panel.kt"}""")!!)
+        assertEquals(Tool("b", "edit", "Panel.kt"), called.last())
+        for (end in listOf("success", "failed")) {
+            assertEquals(initial, called.applyEvent(event(end, """"content":[]""")!!))
+        }
+    }
+
+    @Test fun initialActivityKeepsOnlyTheLastSixteenRunningTools() {
+        val parts = (1..18).joinToString(",") { """{"type":"tool","id":"$it","name":"read","state":{"status":"running"}}""" }
+        val message = JsonParser.parseString("""{"type":"assistant","content":[$parts,{"type":"tool","state":null}]}""").asJsonObject
+        assertEquals((3..18).map { it.toString() }, runningTools(message).map { it.id })
+    }
+
+    @Test fun liveToolsUseAShortLivedTicketAndIgnoreOtherSessions() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/hub"), "client")
+            server.serve("""{"token":"short+lived"}""")
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    for (id in listOf("other", "ses_1")) {
+                        webSocket.send("""{"type":"event","payload":{"type":"session.tool.input.started",
+                            "data":{"sessionID":"$id","id":"call","name":"read"}}}""")
+                    }
+                }
+            }))
+            server.serve("""{"data":[]}""")
+            val tools = withTimeout(3_000) { hub.tools(listOf(session)).first { it.values.any { tool -> tool != null } } }
+            assertEquals(mapOf(session.id to Tool("call", "read")), tools)
+            val ticket = server.next()
+            assertEquals("/hub/auth/url-token", ticket.path)
+            assertEquals("Bearer client", ticket.getHeader("Authorization"))
+            val socket = server.next()
+            assertEquals("/hub/api/global/event/ws?oc_url_token=short%2Blived", socket.path)
+            assertNull(socket.getHeader("Authorization"))
+            assertEquals(server.url("/").toString().trimEnd('/'), socket.getHeader("Origin"))
+        }
+    }
+
+    @Test fun diffUsesTheMatchingHistoricalTurnAcrossPagesAndRoutesToItsMachine() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val notice = ResultNotice(session.id, "ok", false, "msg_old")
+            server.serve("""{"data":[{"type":"user","id":"msg_new"},{"type":"idle"},
+                {"type":"assistant","id":"msg_old"}],"cursor":{"next":"cursor+"}}""",
+                """{"data":[{"type":"user","id":"msg_start"}]}""",
+                """{"data":[{"file":"a.kt","additions":4,"deletions":1,"patch":"content"}]}""")
+            assertEquals(listOf(FileChange("a.kt", 4, 1)), hub.changes(session, notice))
+            val calls = List(3) { server.next() }
+            assertTrue(calls.all { it.getHeader("x-opencode-directory") == "%2Fnodes%2Faabbccddeeff%2Fapp%20ui" })
+            assertEquals("v1", calls.first().getHeader("x-openchamber-part-shells"))
+            assertEquals("desc", calls.first().requestUrl?.queryParameter("order"))
+            assertNull(calls[1].requestUrl?.queryParameter("order"))
+            assertEquals("cursor+", calls[1].requestUrl?.queryParameter("cursor"))
+            assertEquals("/api/session/ses_1/diff?from=msg_start&context=0", calls.last().path)
+        }
+    }
+
+    @Test fun unavailableResultsNeverFallBackToTheLatestDiff() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val notice = ResultNotice(session.id, "error", true, "msg_old")
+            server.serve("""{"data":[{"type":"user","id":"msg_new"}]}""",
+                """{"data":[{"type":"assistant","id":"msg_old"},{"type":"idle"},{"type":"user","id":"msg_before"}]}""")
+            assertNull(hub.changes(session, notice.copy(messageId = null)))
+            repeat(2) { assertNull(hub.changes(session, notice)) }
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertTrue(server.next().path!!.contains("/message?")) }
+        }
+    }
+
+    @Test fun interruptRequiresTheSameRunningTurnAndSendsOnlyOnce() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/hub"), "test")
+            server.serve(detail, nodes, busy, """{"interrupted":true}""", busy.replace("5000", "null"), detail, busy)
+            hub.interrupt(session, 5000) { true }
+            assertNull(hub.board(null).turns[session.id]?.startedAt)
+            try {
+                hub.interrupt(session, 5000) { true }
+                fail("Duplicate stop")
+            } catch (_: TurnChanged) {}
+            assertEquals(6, server.requestCount)
+            val post = List(server.requestCount) { server.next() }.single { it.method == "POST" }
+            assertEquals("/hub/api/session/ses_1/interrupt", post.path)
+            assertEquals("%2Fnodes%2Faabbccddeeff%2Fapp%20ui", post.getHeader("x-opencode-directory"))
+            assertEquals("{}", post.body.readUtf8())
+        }
+    }
+
+    @Test fun neverInterruptAfterTurnChangePendingDecisionMoveLockOrPartialSnapshot() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val pending = busy.replace("\"pending\":{}", """"pending":{"ses_1":{"permissions":[$permission]}}""")
+            server.serve(detail, nodes, busy.replace("5000", "9000"), detail, busy.replace("busy", "idle"),
+                detail, pending, detail.replace("app ui", "elsewhere"), detail, busy, detail, busy.replace("true", "false"))
+            repeat(6) { attempt ->
+                var checks = 0
+                try {
+                    hub.interrupt(session, 5000) { attempt != 4 || ++checks == 1 }
+                    fail("Stale stop")
+                } catch (_: TurnChanged) {
+                    assertNotEquals(5, attempt)
+                } catch (_: Incomplete) {
+                    assertEquals(5, attempt)
+                }
+            }
+            assertEquals(12, server.requestCount)
+            repeat(12) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    @Test fun neverRetryAnInterruptEvenIfTheServerRequestsImmediateReplay() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(detail, nodes, busy)
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+            server.serve("""{"interrupted":true}""")
+            try {
+                hub.interrupt(session, 5000) { true }
+                fail("Replayed POST")
+            } catch (e: HttpFailure) {
+                assertEquals(503, e.code)
+            }
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test fun unrecognizedPendingRequestsBlockInterruptAndOpenInTheFullClient() = runBlocking<Unit> {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val pending = busy.replace("\"pending\":{}", """"pending":{"ses_1":{"permissions":[{"id":"../bad","sessionID":"ses_1"}]}}""")
+            assertTrue(parse(busy.replace("\"pending\":{}", """"pending":{"ses_1":{"permissions":[]}}""")).pending.isEmpty())
+            server.serve(detail, nodes, pending, """{"interrupted":true}""")
+            try {
+                hub.interrupt(session, 5000) { true }
+                fail("Interrupted with an unrecognized decision pending")
+            } catch (_: TurnChanged) {}
+            assertEquals(3, server.requestCount)
+            repeat(3) { assertEquals("GET", server.next().method) }
+            val request = parse(pending).pending.single()
+            assertEquals(session.id, request.session)
+            assertTrue(request.choices.isEmpty())
+            assertThrows(IllegalArgumentException::class.java) { request.answer("once") }
+        }
+    }
 
     @Test fun expandedResultRestoresOnlyTheMatchingPreviewsLineBreaks() = runBlocking {
         MockWebServer().use { server ->

@@ -5,15 +5,16 @@ import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import okio.BufferedSink
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Proxy
@@ -24,6 +25,7 @@ import kotlin.coroutines.resumeWithException
 
 class HttpFailure(val code: Int) : IOException("HTTP $code")
 class Changed : Exception()
+class TurnChanged : Exception()
 
 fun Exception.explanation() = when (this) {
     is Changed -> "La solicitud cambió o ya se respondió."
@@ -79,17 +81,29 @@ class Hub(val url: HttpUrl, val token: String) {
     private val stream = EventSources.createFactory(http.newBuilder()
         .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
     private val known = mutableMapOf<String, Session>()
+    private val stopping = mutableMapOf<String, Long>()
     private val nodes = mutableMapOf<String, String>()
     private var localName: String? = null
 
-    private fun request(path: String) = Request.Builder()
-        .url(url.newBuilder().addPathSegments(path).build())
+    private fun request(path: String, query: Map<String, String> = emptyMap()) = Request.Builder()
+        .url(url.newBuilder().addPathSegments(path).apply {
+            query.forEach { (key, value) -> addQueryParameter(key, value) }
+        }.build())
         .apply { if (token.isNotEmpty()) header("Authorization", "Bearer $token") }
 
-    private suspend fun json(path: String, body: JsonObject? = null, directory: String? = null): JsonObject {
-        val builder = request(path).header("Accept", "application/json")
+    private suspend fun json(path: String, body: JsonObject? = null, directory: String? = null,
+                             query: Map<String, String> = emptyMap(), discard: Boolean = false): JsonObject {
+        val builder = request(path, query).header("Accept", "application/json")
+        if (path.endsWith("/message")) builder.header("x-openchamber-part-shells", "v1")
         if (directory != null) builder.header("x-opencode-directory", URLEncoder.encode(directory, "UTF-8").replace("+", "%20"))
-        if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
+        if (body != null) builder.post(object : RequestBody() {
+            private val bytes = body.toString().toByteArray()
+            override fun contentType() = "application/json".toMediaType()
+            override fun contentLength() = bytes.size.toLong()
+            // retryOnConnectionFailure alone still replays a 503 with Retry-After: 0.
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+        })
         val call = (if (body == null) http else posts).newCall(builder.build())
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
@@ -99,7 +113,7 @@ class Hub(val url: HttpUrl, val token: String) {
                     continuation.resumeWith(runCatching {
                         response.use {
                             if (!it.isSuccessful) throw HttpFailure(it.code)
-                            if (body != null && directory != null) return@use JsonObject()
+                            if (discard) return@use JsonObject()
                             JsonParser.parseReader(requireNotNull(it.body).charStream()).asJsonObject
                         }
                     })
@@ -139,12 +153,92 @@ class Hub(val url: HttpUrl, val token: String) {
     suspend fun status() = parseStatus(json("api/sessions/status"))
 
     // Bound optional lookups and keep their failures out of the stream's connection state.
-    private suspend fun displayData(path: String, directory: String? = null): JsonObject? = try {
-        withTimeoutOrNull(1_500) { json(path, directory = directory) }
+    private suspend fun displayData(path: String, directory: String? = null,
+                                    query: Map<String, String> = emptyMap()): JsonObject? = try {
+        withTimeoutOrNull(1_500) { json(path, directory = directory, query = query) }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
         null
+    }
+
+    private suspend fun messages(session: Session, limit: Int, cursor: String? = null) =
+        displayData("api/session/${session.id}/message", session.directory, mapOf(
+            (if (cursor == null) "order" to "desc" else "cursor" to cursor), "limit" to limit.toString()))
+
+    private suspend fun promptFor(session: Session, messageId: String): String? {
+        var cursor: String? = null
+        var matched = false
+        repeat(4) {
+            val page = messages(session, 50, cursor) ?: return null
+            for (message in page.objects("data")) {
+                val type = message.text("type") ?: return null
+                if (!matched) {
+                    matched = type == "assistant" && message.text("id") == messageId
+                    continue
+                }
+                // An older notification must never inherit another turn's diff.
+                if (type == "idle") return null
+                if (type == "user") return message.text("id")?.takeIf(identifier::matches)
+            }
+            cursor = page.getAsJsonObject("cursor")?.text("next") ?: return null
+        }
+        return null
+    }
+
+    suspend fun changes(session: Session, notice: ResultNotice): List<FileChange>? {
+        val id = notice.messageId ?: return null
+        if (notice.session != session.id || session.directory.isBlank()) return null
+        return try {
+            val prompt = withTimeoutOrNull(1_500) { promptFor(session, id) } ?: return null
+            val reply = displayData("api/session/${session.id}/diff", session.directory,
+                mapOf("from" to prompt, "context" to "0")) ?: return null
+            if (!reply.has("data")) return null
+            reply.objects("data").map {
+                FileChange(it.text("file") ?: return null,
+                    it.number("additions")?.takeIf { n -> n in 0..Int.MAX_VALUE }?.toInt() ?: return null,
+                    it.number("deletions")?.takeIf { n -> n in 0..Int.MAX_VALUE }?.toInt() ?: return null)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // The notification SSE carries status only. The extra socket belongs to the visible list.
+    internal fun tools(sessions: List<Session>) = callbackFlow {
+        val ids = sessions.map { it.id }.toSet()
+        val calls = mutableMapOf<String, List<Tool>>()
+        fun update(id: String, event: ToolEvent? = null, initial: List<Tool> = emptyList()) {
+            synchronized(calls) {
+                // A tool can finish while its initial message is still in flight.
+                if (event == null && id in calls) return
+                calls[id] = if (event == null) initial else calls[id].orEmpty().applyEvent(event)
+                trySend(calls.mapValues { it.value.lastOrNull() })
+            }
+        }
+        val ticket = withTimeoutOrNull(1_500) { json("auth/url-token", JsonObject()).text("token") }
+            ?: throw IOException()
+        val request = request("api/global/event/ws", mapOf("oc_url_token" to ticket))
+            .removeHeader("Authorization")
+            .header("Origin", url.newBuilder().encodedPath("/").build().toString().removeSuffix("/")).build()
+        val socket = http.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                for (session in sessions.take(6)) launch {
+                    val last = messages(session, 1)?.objects("data")?.firstOrNull() ?: return@launch
+                    update(session.id, initial = runningTools(last))
+                }
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                runCatching { toolEvent(text) }.getOrNull()?.let {
+                    if (it.session in ids) update(it.session, it)
+                }
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { close() }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { close(t) }
+        })
+        awaitClose { socket.cancel() }
     }
 
     suspend fun resultText(session: Session, notice: ResultNotice): String {
@@ -187,19 +281,35 @@ class Hub(val url: HttpUrl, val token: String) {
         return Session(id, data.text("title") ?: id, dir, if (node == null) localName ?: url.host else nodes[node] ?: node)
     }
 
-    suspend fun board(notice: ResultNotice?): Board {
+    suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList()): Board {
         val state = status()
+        val offset = state.serverTime?.minus(System.currentTimeMillis()) ?: 0L
         val result = notice?.takeUnless { it.session in state.ids }
         val ids = state.ids + listOfNotNull(result?.session)
-        known.keys.retainAll(ids)
-        val sessions = ids.map { id ->
+        known.keys.retainAll(ids + history.map { it.session })
+        stopping.keys.retainAll(state.running.keys)
+        suspend fun lookup(id: String) =
             known[id] ?: try {
                 session(id).also { known[id] = it }
             } catch (_: IOException) {
                 Session(id, id, "", "Sin identificar")
             }
-        }
-        return Board(sessions, state.pending, result)
+        return Board(ids.map { lookup(it) }, state.pending, result, turns = state.running, clockOffset = offset,
+            recent = history.map { Finished(lookup(it.session), it) })
+    }
+
+    suspend fun interrupt(session: Session, startedAt: Long, stillActive: () -> Boolean) {
+        val id = session.id
+        if (startedAt <= 0 || !identifier.matches(id) || session.directory.isBlank() ||
+            !stillActive() || stopping[id] == startedAt || session(id) != session) throw TurnChanged()
+        val state = status()
+        if (state.running[id]?.startedAt != startedAt || state.pending.any { it.session == id } ||
+            !stillActive() || stopping[id] == startedAt) throw TurnChanged()
+        stopping[id] = startedAt
+        val result = json("api/session/$id/interrupt", JsonObject(), session.directory)
+        val interrupted = requireNotNull(result["interrupted"])
+        require(interrupted.isJsonPrimitive && interrupted.asJsonPrimitive.isBoolean)
+        if (!interrupted.asBoolean) throw TurnChanged()
     }
 
     suspend fun reply(session: Session, ask: Ask, value: String, stillActive: () -> Boolean) {
@@ -207,6 +317,6 @@ class Hub(val url: HttpUrl, val token: String) {
         if (session.directory.isBlank() || session.id != ask.session ||
             session(session.id) != session || status().pending.singleOrNull { it.key == ask.key } != ask ||
             !stillActive()) throw Changed()
-        json("api/session/${session.id}/${ask.kind}/${ask.id}/reply", body, session.directory)
+        json("api/session/${session.id}/${ask.kind}/${ask.id}/reply", body, session.directory, discard = true)
     }
 }
