@@ -13,7 +13,7 @@ Este APK es un provider externo de Essentials. Mantené los cambios en este repo
 
 - Mantené un único SSE por hub, incluidas sus máquinas, mientras el host esté vinculado y la pantalla encendida y desbloqueada. Al bloquear, apagar o perder el host, cancelá la conexión y limpiá el contenido. Al reconectar, recuperá el estado sin polling periódico.
 - Una solicitud puede resolverse en otro cliente sin evento SSE. Conservá los pendientes ante `complete: false`. Antes de responder, revalidá sesión, directorio, solicitud completa y vigencia de la conexión en `Hub.reply`. Bloqueá respuestas duplicadas y reintentos automáticos de envío. Derivá solicitudes ambiguas a OpenChamber. La demo nunca envía respuestas.
-- Usá HTTPS en release y Android Keystore para las credenciales. Mantené la firma estable: cambiarla invalida la autorización de Essentials.
+- Exigí HTTPS para destinos públicos. Para [HTTP local](README.md#http-en-red-local), conservá el aviso previo y usá el cliente de `Hub` sin proxy ni redirecciones. Android habilita HTTP a nivel de app; `LocalDns` limita las IP en cada conexión, incluido SSE. Guardá las credenciales con Android Keystore y mantené la firma estable para conservar la autorización de Essentials.
 
 ## Verificación
 

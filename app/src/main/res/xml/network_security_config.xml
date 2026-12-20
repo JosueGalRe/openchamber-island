@@ -1,0 +1,4 @@
+<network-security-config>
+    <!-- Android cannot list user-supplied subnets here. Hub restricts HTTP to direct local routes. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

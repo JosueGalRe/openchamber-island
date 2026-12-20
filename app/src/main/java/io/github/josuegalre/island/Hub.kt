@@ -13,7 +13,10 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
@@ -30,20 +33,49 @@ fun Exception.explanation() = when (this) {
 
 fun hubAddress(input: String): HttpUrl {
     val url = input.trim().toHttpUrl()
-    require(url.isHttps || (BuildConfig.DEBUG && url.host == "10.0.2.2"))
+    require(url.isHttps || isLocalHost(url.host))
     require(url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null)
     return url
 }
 
-private val http = OkHttpClient.Builder()
+private fun InetAddress.isLocalHub(): Boolean {
+    if (isLoopbackAddress || isSiteLocalAddress) return true
+    val bytes = address
+    // Shared address space used by Tailscale (100.64/10) and IPv6 unique local addresses (fc00::/7).
+    return if (bytes.size == 4) bytes[0].toInt() == 100 && bytes[1].toInt() in 64..127
+    else (bytes[0].toInt() and 0xfe) == 0xfc
+}
+
+private fun isLocalHost(host: String): Boolean {
+    // HttpUrl has already parsed IPv6 literals. Never resolve a hostname on the UI thread.
+    if (':' in host) return InetAddress.getByName(host).isLocalHub()
+    if (host.any { it.isLetter() }) return '.' !in host || host.endsWith(".local") ||
+        host.endsWith(".lan") || host.endsWith(".home.arpa") || host.endsWith(".ts.net")
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val bytes = ByteArray(4) { i ->
+        parts[i].toIntOrNull()?.takeIf { it in 0..255 }?.toByte() ?: return false
+    }
+    return InetAddress.getByAddress(bytes).isLocalHub()
+}
+
+// Check the actual routes on every new HTTP connection, including SSE reconnects.
+internal object LocalDns : Dns {
+    override fun lookup(hostname: String): List<InetAddress> =
+        Dns.SYSTEM.lookup(hostname).filter { it.isLocalHub() }.ifEmpty { throw UnknownHostException(hostname) }
+}
+
+private val baseHttp = OkHttpClient.Builder()
     .followRedirects(false).followSslRedirects(false)
     .callTimeout(15, TimeUnit.SECONDS).build()
-// Let reads replace a stale pooled connection. Never replay a decision or sign-in.
-private val posts = http.newBuilder().retryOnConnectionFailure(false).build()
-private val stream = EventSources.createFactory(http.newBuilder()
-    .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
+private val localHttp = baseHttp.newBuilder().proxy(Proxy.NO_PROXY).dns(LocalDns).build()
 
 class Hub(val url: HttpUrl, val token: String) {
+    private val http = if (url.isHttps) baseHttp else localHttp
+    // Let reads replace a stale pooled connection. Never replay a decision or sign-in.
+    private val posts = http.newBuilder().retryOnConnectionFailure(false).build()
+    private val stream = EventSources.createFactory(http.newBuilder()
+        .callTimeout(0, TimeUnit.SECONDS).readTimeout(55, TimeUnit.SECONDS).build())
     private val known = mutableMapOf<String, Session>()
     private val nodes = mutableMapOf<String, String>()
 

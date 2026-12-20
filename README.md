@@ -8,11 +8,17 @@ Provider de [Essentials](https://github.com/sameerasw/essentials) para ver y res
 ## Conectar
 
 1. Instalá Essentials y el APK de OpenChamber Island. La vista previa funciona sin conexión y sus botones son simulados.
-2. Ingresá la URL HTTPS directa del hub y una contraseña de OpenChamber o un client token `oc_client_…`. Si usás contraseña, la app la intercambia por un token en `/auth/session`. El token y la URL se guardan cifrados con una clave de Android Keystore.
+2. Ingresá la dirección del hub con el protocolo y el puerto, por ejemplo `http://192.168.1.20:4097` en casa o `https://hub.example.com` en Internet. Usá la IP de la máquina que corre OpenChamber: `localhost` apunta al teléfono. Ingresá la contraseña de OpenChamber o un client token `oc_client_…`. La app intercambia la contraseña por un token en `/auth/session` y guarda la URL y el token cifrados con Android Keystore.
 3. Tocá **Abrir Essentials**. Activá **Island** y, en **Island apps**, autorizá **OpenChamber Island**. Essentials comprueba la firma en cada conexión. Si ya personalizaste el orden, podés mover el provider en **Re-order**.
 4. Tocá la isla para ver las sesiones. La mano indica decisiones pendientes. Podés permitir una vez o rechazar un comando `bash` corto de una sola línea, o elegir una opción de una pregunta simple. Para otras solicitudes, instalá la app oficial de OpenChamber y conectala al mismo hub.
 
 **Desconectar** borra el acceso guardado en Android. Para invalidar el token también en el servidor, revocá el cliente en OpenChamber. Si el token vence, desconectá y volvé a conectar.
+
+### HTTP en red local
+
+Desde la 0.1.1, **Conectar por HTTP** acepta IP privadas, loopback, IPv6 local y direcciones `100.64.0.0/10` como las de Tailscale. También admite nombres cortos y los sufijos `.local`, `.lan`, `.home.arpa` y `.ts.net` cuando resuelven a una IP permitida. El cliente comprueba las IP al abrir cada conexión HTTP y omite los proxies del sistema para ese tráfico.
+
+**HTTP transmite las credenciales y el contenido sin cifrar y no verifica la identidad del hub.** Al desbloquear, la app puede reconectarse a la misma IP en otra red. Preferí HTTPS o una VPN de confianza. Si usás una IP de la LAN, desconectá el hub antes de cambiar a una red que no controlás.
 
 ## Alcance de la v0
 
@@ -30,7 +36,7 @@ Con Android SDK 37, `ANDROID_HOME` y JDK 25:
 ./gradlew :app:test :app:lintDebug :app:lintRelease :app:assembleDebug :app:assembleRelease
 ```
 
-Los APK quedan en `app/build/outputs/apk/`. Debug permite HTTP únicamente al host del emulador (`10.0.2.2`). Release usa HTTPS y se firma si existen `~/.android/openchamber-island/release.p12` (alias `island`) y `storepass` en esa carpeta. Conservá ambos archivos privados y respaldados para actualizar sin cambiar la firma. Sin ellos se genera un APK release sin firmar.
+Los APK quedan en `app/build/outputs/apk/`. Debug y release aplican las mismas reglas de red. Release se firma si existen `~/.android/openchamber-island/release.p12` (alias `island`) y `storepass` en esa carpeta. Conservá ambos archivos privados y respaldados para actualizar sin cambiar la firma. Sin ellos se genera un APK release sin firmar.
 
 `vendor/essentials` contiene las fuentes de `island-sdk` e `island-sdk-compose` y las reglas de R8 de [Essentials 9917a4e](https://github.com/sameerasw/essentials/tree/9917a4e07d99f36959a194caee38ca9053889ab1). La [licencia MIT](app/src/main/assets/essentials-LICENSE.txt) también se incluye en el APK.
 

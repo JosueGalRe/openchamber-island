@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class HubTest {
@@ -61,10 +62,28 @@ class HubTest {
             event("openchamber:notification", """{"kind":"error","sessionId":"ses_1","body":"Falló"}""")?.notice)
     }
 
-    @Test fun addressesAreDirectAndEncrypted() {
-        for (url in listOf("http://example.com", "https://a:b@host", "https://host/?token=test", "https://host/#id"))
-            assertThrows(IllegalArgumentException::class.java) { hubAddress(url) }
+    @Test fun allowsExplicitHttpForLocalHubs() {
+        for (host in listOf("10.0.2.2", "192.168.1.21", "172.16.0.1", "172.31.255.254", "127.0.0.1",
+            "100.64.0.1", "100.127.255.254", "[::1]", "[fd00::2]", "hub", "hub.local", "hub.lan")) {
+            val url = "http://$host:4097/oc"
+            assertEquals(url, hubAddress(url).toString())
+        }
         assertEquals("https://example.com/path", hubAddress(" https://example.com/path ").toString())
+    }
+
+    @Test fun rejectsPublicHttpAndUnsafeHubUrls() {
+        for (url in listOf("http://example.com", "http://8.8.8.8", "http://[2001:db8::1]", "http://172.15.1.1",
+            "http://172.32.1.1", "http://100.63.1.2", "http://100.128.0.1", "http://192.168.1.1.example.com",
+            "http://10.0.0.256", "http://10.0.0.1@public.example", "http://u:p@hub.local", "https://a:b@host",
+            "https://host/?token=test", "https://host/#id", "192.168.1.1:4097"))
+            assertThrows(url, IllegalArgumentException::class.java) { hubAddress(url) }
+    }
+
+    @Test fun cleartextDnsOnlyReturnsLocalRoutes() {
+        assertTrue(LocalDns.lookup("127.0.0.1").single().isLoopbackAddress)
+        assertTrue(LocalDns.lookup("192.168.1.2").single().isSiteLocalAddress)
+        assertThrows(UnknownHostException::class.java) { LocalDns.lookup("8.8.8.8") }
+        assertThrows(UnknownHostException::class.java) { LocalDns.lookup("2001:db8::1") }
     }
 
     private fun MockWebServer.serve(vararg bodies: String) {

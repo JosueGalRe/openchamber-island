@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -100,10 +101,14 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (!saved) {
+            val base = remember(url) { runCatching { hubAddress(url) }.getOrNull() }
+            val localHttp = base?.isHttps == false
             Text("Conectá tu hub para ver las sesiones de todas sus máquinas.", color = Muted)
-            OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), enabled = !checking,
-                label = { Text("Dirección HTTPS") }, placeholder = { Text("https://hub.example.com") },
+            OutlinedTextField(url, { url = it; problem = null }, Modifier.fillMaxWidth(), enabled = !checking,
+                label = { Text(stringResource(R.string.hub_address)) },
+                placeholder = { Text(stringResource(R.string.hub_example)) },
                 singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+            if (localHttp) Text(stringResource(R.string.http_warning), color = Orange, fontSize = 14.sp)
             OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), enabled = !checking,
                 label = { Text("Contraseña o client token") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -113,9 +118,8 @@ class MainActivity : ComponentActivity() {
                 problem = null
                 scope.launch {
                     try {
-                        val base = runCatching { hubAddress(url) }.getOrNull()
                         if (base == null) {
-                            problem = "Usá la dirección HTTPS directa, sin credenciales ni parámetros."
+                            problem = getString(R.string.invalid_hub_address)
                             return@launch
                         }
                         val hub = if (secret.trim().startsWith("oc_client_")) Hub(base, secret.trim())
@@ -138,11 +142,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }, Modifier.fillMaxWidth().heightIn(min = 50.dp), enabled = !checking && secret.isNotBlank() && url.isNotBlank()) {
-                Text(if (checking) "Verificando…" else "Conectar")
+                Text(stringResource(when {
+                    checking -> R.string.verifying
+                    localHttp -> R.string.connect_http
+                    else -> R.string.connect
+                }))
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(client?.url?.host ?: "Hub", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                Text(client?.url?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
+                    Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = {
                     connection.clear()
                     client = null

@@ -1,4 +1,11 @@
 <resources>
     <string name="app_name">OpenChamber Island</string>
     <string name="provider_description">Sesiones activas, permisos, preguntas y resultados de OpenChamber.</string>
+    <string name="hub_address">Dirección del hub</string>
+    <string name="hub_example" translatable="false">http://192.168.1.20:4097</string>
+    <string name="invalid_hub_address">Usá https:// o, para un hub local, http:// con una IP privada o nombre local. Quitá las credenciales y los parámetros de la URL.</string>
+    <string name="http_warning">Por HTTP, las credenciales y las respuestas viajan sin cifrar. La app se reconecta al desbloquear, incluso si cambiás de red. Usalo solo en redes de confianza.</string>
+    <string name="connect_http">Conectar por HTTP</string>
+    <string name="connect">Conectar</string>
+    <string name="verifying">Verificando…</string>
 </resources>
