@@ -117,6 +117,106 @@ class HubTest {
     }
     private fun MockWebServer.next() = requireNotNull(takeRequest(1, TimeUnit.SECONDS))
 
+    private val target = Finished(session, ResultNotice(session.id, "Listo", false, "msg_1"))
+    private val tail = """{"data":[{"type":"idle"},{"type":"assistant","id":"msg_1"}]}"""
+
+    @Test fun quickReplyValidatesTheLatestTurnAndPostsTextOnlyOnce() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(detail, nodes, busy.replace("busy", "idle"), tail)
+            server.enqueue(MockResponse().setResponseCode(204))
+            hub.prompt(target, "  Revisá el login  ") { true }
+            assertTrue(runCatching { hub.prompt(target, "Otro") { true } }.exceptionOrNull() is TurnChanged)
+            assertEquals(5, server.requestCount)
+            repeat(3) { assertEquals("GET", server.next().method) }
+            assertEquals("/api/session/ses_1/message?order=desc&limit=2", server.next().path)
+            val post = server.next()
+            assertEquals("POST", post.method)
+            assertEquals("/api/session/ses_1/prompt", post.path)
+            assertEquals("%2Fnodes%2Faabbccddeeff%2Fapp%20ui", post.getHeader("x-opencode-directory"))
+            assertEquals("""{"text":"Revisá el login"}""", post.body.readUtf8())
+        }
+    }
+
+    @Test fun staleAmbiguousOrLockedQuickRepliesNeverPost() = runBlocking {
+        val idle = busy.replace("busy", "idle")
+        for ((info, snapshot, messages) in listOf(
+            Triple(detail.replace("app ui", "moved"), idle, tail),
+            Triple(detail, busy, tail), Triple(detail, idle.replace("idle", "unknown"), tail),
+            Triple(detail, idle.replace("true", "false"), tail),
+            Triple(detail, status.replace("retry", "idle"), tail),
+            Triple(detail, idle, tail.replace("msg_1", "msg_2")),
+            Triple(detail, idle, tail.replace("idle", "user")),
+            Triple(detail, idle, tail.replace("assistant", "user")),
+            Triple(detail, idle, tail)
+        )) MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(info, nodes, snapshot, messages, "{}")
+            var unlocked = true
+            val lock = info == detail && snapshot == idle && messages == tail
+            val result = runCatching { hub.prompt(target, "Continuá.") { unlocked.also { if (lock) unlocked = false } } }
+            assertTrue(result.isFailure)
+            repeat(server.requestCount) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    @Test fun ambiguousPromptFailurePreventsReplayingTheSameMessage() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(detail, nodes, busy.replace("busy", "idle"), tail)
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+            server.serve("{}")
+            assertTrue(runCatching { hub.prompt(target, "Continuá.") { true } }.exceptionOrNull() is HttpFailure)
+            assertTrue(runCatching { hub.prompt(target, "Continuá.") { true } }.exceptionOrNull() is TurnChanged)
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test fun focusKeepsAllRequestsButOnlyShowsMatchingResultsWarningsAndRecap() {
+        val other = Session("other", "Otro", "/nodes/b/app ui", "PC")
+        val peer = session.copy(id = "peer")
+        val ask = parse(status).pending.first().copy(session = other.id)
+        val done = Completion(session.id, session.title, "succeeded", 100, session.directory)
+        val recap = Recap(listOf(done, done.copy(id = other.id, directory = other.directory)), setOf(ask.key))
+        val outside = other.copy(id = "outside")
+        val board = Board(listOf(session, peer, other, outside), listOf(ask), target.notice.copy(session = outside.id),
+            pinned = outside, recent = listOf(target), warnings = mapOf(outside.id to Warning.QUIET))
+        val focus = Focus.forProject(session.directory)
+        assertFalse(focus.key.contains(session.directory))
+        val visible = board.focused(focus)
+        assertEquals(listOf(session, peer, other), visible.active)
+        assertEquals(listOf(ask), visible.pending)
+        assertTrue(visible.warnings.isEmpty())
+        assertNull(visible.pinned)
+        assertNull(visible.result)
+        assertEquals(Recap(listOf(done), setOf(ask.key)), recap.current(visible, focus))
+        val single = board.focused(Focus(peer.id))
+        assertEquals(listOf(peer, other), single.active)
+        assertTrue(single.recent.isEmpty())
+        assertSame(board, board.focused(null))
+    }
+
+    @Test fun agentsOnlyCountConfirmedChildrenOfTheCurrentTurn() {
+        val child = session.copy(id = "busy", parent = session.id)
+        val board = Board(listOf(session, child), turns = mapOf(session.id to Turn(100)))
+        val page = listedSessions(JsonParser.parseString("""{"data":[
+            {"id":"busy","parentID":"ses_1","time":{"idle":110},"outcome":"succeeded"},
+            {"id":"old","parentID":"ses_1","time":{"idle":99},"outcome":"succeeded"},
+            {"id":"bad","parentID":"ses_1","time":{"idle":200}},
+            {"id":"done","parentID":"ses_1","time":{"idle":120},"outcome":"failed"},
+            {"id":"linked","metadata":{"openchamber":{"kind":"operator-child","parentID":"ses_1"}},
+             "time":{"idle":130},"outcome":"succeeded"}
+        ]}""").asJsonObject)
+        val group = board.agents(page).getValue(session.id)
+        assertEquals(listOf("busy", "done", "linked"), group.map { it.id })
+        assertEquals(2, group.count { it.completed != null })
+        assertEquals(listOf("busy"), board.agents(emptyList()).getValue(session.id).map { it.id })
+        val waiting = board.copy(sessions = listOf(child), turns = mapOf(child.id to Turn(105)))
+        val parent = ListedSession(session.id, session.title, null, session.directory, null)
+        assertEquals(listOf(child.id), waiting.agents(page + parent).getValue(session.id).map { it.id })
+        assertTrue(waiting.agents(page).isEmpty())
+    }
+
     @Test fun pinSurvivesIdleAndUsesTheProjectModelWithoutASecondCompactSession() = runBlocking {
         MockWebServer().use { server ->
             val hub = Hub(server.url("/"), "test")

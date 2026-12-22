@@ -21,7 +21,8 @@
    Stack the option label and its 13sp secondary description inside one target.
    Offer a text action to open the session for custom answers when allowed.
    Keep paragraph breaks in the result without revealing more than the preview.
-   In the list, align elapsed time to the right of the session title. Stack
+   In the list, align elapsed time to the right of the session title. Move
+   time, pin and stop below the details when space is tight. Stack
    project and machine, model and measured context, then one line of live
    activity. Pair a yellow warning triangle with the reason below that line.
    Use OpenChamber's 24dp stop square (red outline, 20% fill) in a separate
@@ -34,13 +35,20 @@
    On unlock, use a single inset summary with pending requests and completed
    sessions. Let the user dismiss it. In Brief, keep a pinned session first
    even when idle. Give the pin its own 48dp target and fill it when selected.
-   Group remaining quotas by provider below the list, with local reset times.
+   Show the connection state beneath the summary. Put Focus and Cuotas at
+   the top of Brief. Group limits by provider on a separate page with local
+   reset times. Keep decisions outside Focus filters and collapsed groups.
+   Nest agents below their parent with a disclosure and a completed count.
+   In a result, open a separate editor for quick replies. Presets fill the
+   field; only Enviar submits. Hide details and actions in private mode.
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options
    with descriptions. Cap the scroll area at 480dp for questions and 390dp
-   elsewhere. On overflow, keep 48dp scroll controls below it: Essentials
-   handles swipes itself and only forwards taps. Never truncate an approval.
+   elsewhere. On overflow, center two icon-only chevrons vertically on the
+   right, each in a 48dp target with an 8dp gap. Keep both in place and
+   disable the unavailable direction. Essentials handles swipes itself and
+   only forwards taps. Never truncate an approval.
    Brief owns the background and gestures. In its 64dp wide card,
    center a 32dp status icon beside the text with a 12dp gap and 16dp insets.
    In a square, move the icon above the text and allow two summary lines.

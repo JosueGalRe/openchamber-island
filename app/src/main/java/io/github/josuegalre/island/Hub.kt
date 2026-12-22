@@ -88,6 +88,7 @@ class Hub(val url: HttpUrl, val token: String) {
     private val catalogs = linkedMapOf<String, Map<String, CatalogModel>>()
     private val reads = Semaphore(3)
     private val stopping = mutableMapOf<String, Long>()
+    private val prompted = mutableMapOf<String, String>()
     private val nodes = mutableMapOf<String, String>()
     private var localName: String? = null
 
@@ -119,7 +120,10 @@ class Hub(val url: HttpUrl, val token: String) {
                     continuation.resumeWith(runCatching {
                         response.use {
                             if (!it.isSuccessful) throw HttpFailure(it.code)
-                            if (discard) return@use JsonObject()
+                            if (discard) {
+                                if (it.body?.contentType()?.subtype == "html") throw IOException()
+                                return@use JsonObject()
+                            }
                             JsonParser.parseReader(requireNotNull(it.body).charStream()).asJsonObject
                         }
                     })
@@ -206,10 +210,10 @@ class Hub(val url: HttpUrl, val token: String) {
         return data?.quota(id) ?: Quota(id, emptyList())
     }
 
-    internal suspend fun completed(since: Long, until: Long): List<Completion> {
-        val page = displayData("api/session", query = mapOf("limit" to "200")) ?: return emptyList()
-        return completions(page, since, until)
-    }
+    internal suspend fun overview() = displayData("api/session", query = mapOf("limit" to "200"))
+        ?.let(::listedSessions).orEmpty()
+
+    internal suspend fun completed(since: Long, until: Long) = completions(overview(), since, until)
 
     internal suspend fun progress(session: Session, turn: Turn, observed: () -> Long): Progress? {
         val page = reads.withPermit { messages(session, 1) } ?: return null
@@ -324,7 +328,7 @@ class Hub(val url: HttpUrl, val token: String) {
         val data = json("api/session/$id").getAsJsonObject("data")
         require(data.text("id") == id)
         if (withModel) data.sessionModel()?.let { models[id] = it }
-        val dir = data.getAsJsonObject("location")?.text("directory") ?: data.text("directory").orEmpty()
+        val dir = data.directory()
         val node = if (dir.startsWith("/nodes/")) dir.removePrefix("/nodes/").substringBefore('/') else null
         if (node == null && localName == null) {
             localName = displayData("api/client-auth/connection/candidates")?.text("label")
@@ -339,7 +343,8 @@ class Hub(val url: HttpUrl, val token: String) {
                 nodes[node] = node
             }
         }
-        return Session(id, data.text("title") ?: id, dir, if (node == null) localName ?: url.host else nodes[node] ?: node)
+        return Session(id, data.text("title") ?: id, dir,
+            if (node == null) localName ?: url.host else nodes[node] ?: node, data.parentId())
     }
 
     suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList(), pin: String? = null): Board {
@@ -349,6 +354,7 @@ class Hub(val url: HttpUrl, val token: String) {
         val ids = state.ids + listOfNotNull(result?.session)
         val pinned = pin?.takeIf(identifier::matches)
         known.keys.retainAll(ids + history.map { it.session } + listOfNotNull(pinned))
+        prompted.keys.retainAll(known.keys)
         for ((id, turn) in state.running) {
             if (turn.startedAt != null && turns[id]?.startedAt != turn.startedAt) known.remove(id)
         }
@@ -366,6 +372,25 @@ class Hub(val url: HttpUrl, val token: String) {
         val fixed = pinned?.let { lookup(it) }
         return Board(sessions, state.pending, result, turns = state.running, clockOffset = offset,
             recent = recent, pinned = fixed, models = models.mapValues { (id, model) -> model.copy(tokens = state.context[id]) })
+    }
+
+    internal suspend fun prompt(target: Finished, text: String, stillActive: () -> Boolean) {
+        val (session, notice) = target
+        val id = session.id
+        val messageId = notice.messageId ?: throw TurnChanged()
+        require(text.isNotBlank() && text.length <= 500)
+        if (!target.canPrompt || !stillActive() || prompted[id] == messageId || session(id) != session)
+            throw TurnChanged()
+        val state = status()
+        if (id !in state.idle || id in state.ids) throw TurnChanged()
+        // The latest turn must still end at the exact reply the user read.
+        val tail = messages(session, 2)?.objects("data") ?: throw TurnChanged()
+        if (tail.size != 2 || tail[0].text("type") != "idle" ||
+            tail[1].text("type") != "assistant" || tail[1].text("id") != messageId ||
+            !stillActive() || prompted[id] == messageId) throw TurnChanged()
+        prompted[id] = messageId
+        json("api/session/$id/prompt", JsonObject().apply { addProperty("text", text.trim()) },
+            session.directory, discard = true)
     }
 
     suspend fun interrupt(session: Session, startedAt: Long, stillActive: () -> Boolean) {

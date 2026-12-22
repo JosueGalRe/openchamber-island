@@ -15,7 +15,8 @@ internal fun JsonObject.number(key: String) = get(key)?.takeIf {
 internal val identifier = Regex("[a-zA-Z0-9_-]{1,160}")
 private val unsafe = Regex("[\\p{Cc}\\p{Cf}]")
 
-data class Session(val id: String, val title: String, val directory: String, val machine: String) {
+data class Session(val id: String, val title: String, val directory: String, val machine: String,
+                   val parent: String? = null) {
     val project get() = directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
 }
 
@@ -87,7 +88,7 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
 data class Turn(val startedAt: Long?, val retrying: Boolean = false)
 
 data class Status(val running: Map<String, Turn>, val pending: List<Ask>, val serverTime: Long?,
-                  val context: Map<String, Long> = emptyMap()) {
+                  val context: Map<String, Long> = emptyMap(), val idle: Set<String> = emptySet()) {
     val ids get() = pending.map { it.session }.toSet() + running.keys
 }
 
@@ -95,10 +96,12 @@ class Incomplete : Exception()
 
 fun parseStatus(json: JsonObject): Status {
     if (json["complete"]?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean } != true) throw Incomplete()
+    val idle = mutableSetOf<String>()
     val running = buildMap {
         for ((id, value) in json.getAsJsonObject("sessions").entrySet()) {
             val state = value.asJsonObject
             val status = state.text("status")
+            if (status == "idle") idle.add(id)
             if (identifier.matches(id) && (status == "busy" || status == "retry")) {
                 put(id, Turn(state.number("turnStartedAt")?.takeIf { it > 0 }, status == "retry"))
             }
@@ -121,11 +124,14 @@ fun parseStatus(json: JsonObject): Status {
             if (reading.text("state") == "measured") reading.number("tokens")?.takeIf { it > 0 }?.let { put(id, it) }
         }
     }
-    return Status(running, pending, json.number("serverTime"), context)
+    return Status(running, pending, json.number("serverTime"), context, idle)
 }
 
 data class ResultNotice(val session: String, val message: String, val failed: Boolean, val messageId: String? = null)
-data class Finished(val session: Session, val notice: ResultNotice)
+data class Finished(val session: Session, val notice: ResultNotice) {
+    val canPrompt get() = session.id == notice.session && session.directory.isNotBlank() &&
+        identifier.matches(session.id) && notice.messageId?.matches(identifier) == true
+}
 data class FileChange(val path: String, val additions: Int, val deletions: Int)
 
 internal fun List<ResultNotice>.record(notice: ResultNotice) =

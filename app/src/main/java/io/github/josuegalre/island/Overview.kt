@@ -46,23 +46,57 @@ internal fun JsonObject.quota(id: String): Quota {
     return Quota(text("providerName") ?: id, windows)
 }
 
-internal data class Completion(val id: String, val title: String, val outcome: String, val at: Long)
+internal data class Completion(val id: String, val title: String, val outcome: String, val at: Long,
+                               val directory: String = "")
 internal data class Recap(val completed: List<Completion>, val requests: Set<String>) {
-    fun current(board: Board): Recap? {
+    fun current(board: Board, focus: Focus? = null): Recap? {
         val remaining = board.pending.map { it.key }.intersect(requests)
-        return copy(requests = remaining).takeIf { completed.isNotEmpty() || remaining.isNotEmpty() }
+        val visible = if (focus == null) completed else completed.filter { focus.matches(it.id, it.directory) }
+        return Recap(visible, remaining).takeIf { visible.isNotEmpty() || remaining.isNotEmpty() }
     }
 }
 
-internal fun completions(page: JsonObject, since: Long, until: Long): List<Completion> =
+internal fun JsonObject.directory() = obj("location")?.text("directory") ?: text("directory").orEmpty()
+
+internal fun JsonObject.parentId(): String? {
+    val link = obj("metadata")?.obj("openchamber")
+    val owner = link?.takeIf { it.text("kind") == "operator-child" && it.obj("remoteOwner") == null }
+    return (text("parentID") ?: owner?.text("parentID"))?.takeIf { identifier.matches(it) && it != text("id") }
+}
+
+internal data class ListedSession(val id: String, val title: String, val parent: String?, val directory: String,
+                                  val completed: Completion?)
+
+internal fun listedSessions(page: JsonObject): List<ListedSession> =
     page["data"]?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull { entry ->
         val session = entry.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
         val id = session.text("id")?.takeIf(identifier::matches) ?: return@mapNotNull null
-        val at = session.obj("time")?.number("idle") ?: return@mapNotNull null
-        val outcome = session.text("outcome") ?: return@mapNotNull null
-        if (at <= since || at > until || outcome !in listOf("succeeded", "failed", "interrupted")) return@mapNotNull null
-        Completion(id, session.text("title") ?: id, outcome, at)
-    }.orEmpty().sortedByDescending { it.at }.distinctBy { it.id }
+        val at = session.obj("time")?.number("idle")
+        val outcome = session.text("outcome")
+        val title = session.text("title") ?: id
+        val directory = session.directory()
+        val done = if (at != null && at > 0 && outcome != null && outcome in listOf("succeeded", "failed", "interrupted"))
+            Completion(id, title, outcome, at, directory) else null
+        ListedSession(id, title, session.parentId(), directory, done)
+    }.orEmpty()
+
+internal fun completions(list: List<ListedSession>, since: Long, until: Long) =
+    list.mapNotNull { it.completed }.filter { it.at > since && it.at <= until }
+        .sortedByDescending { it.at }.distinctBy { it.id }
+
+internal fun Board.agents(list: List<ListedSession>): Map<String, List<ListedSession>> {
+    val running = active.associateBy { it.id }
+    val parents = list.associateBy { it.id }
+    val children = running.values.map { ListedSession(it.id, it.title, it.parent, it.directory, null) }
+    return (children + list).distinctBy { it.id }.filter { child ->
+        val id = child.parent ?: return@filter false
+        val parent = running[id] ?: return@filter child.id in running && id in parents
+        if (parent.parent in running || parent.parent in parents) return@filter false
+        if (child.id in running) return@filter true
+        val start = turns[id]?.startedAt ?: return@filter false
+        child.completed != null && child.completed.at >= start
+    }.groupBy { requireNotNull(it.parent) }
+}
 
 enum class Warning { QUIET, COMMAND }
 

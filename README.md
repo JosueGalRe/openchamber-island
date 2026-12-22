@@ -12,20 +12,29 @@ Provider de [Essentials](https://github.com/sameerasw/essentials) para ver y res
 3. Tocá **Abrir Essentials**. Activá **Island** y, en **Island apps**, autorizá **OpenChamber Island**. Essentials comprueba la firma en cada conexión. Si ya personalizaste el orden, podés mover el provider en **Re-order**.
 4. Tocá la isla para ver las sesiones. La mano indica decisiones pendientes. Podés permitir una vez o rechazar un comando `bash` corto de una sola línea, o elegir una opción de una pregunta simple. Si la pregunta admite texto libre, **Otra respuesta en OpenChamber** abre la sesión sin enviar nada. Para eso y para otras solicitudes, instalá la app oficial de OpenChamber y conectala al mismo hub.
 
-La línea muestra el proyecto. Al expandir, vas a ver el nombre de la máquina si el hub lo informa y la descripción de cada opción cuando esté disponible. Si el contenido no cabe, usá **Subir** y **Bajar**. En Essentials 23.1, deslizar hacia la cámara cierra la isla.
+La línea muestra el proyecto. Al expandir, vas a ver el nombre de la máquina si el hub lo informa y la descripción de cada opción cuando esté disponible. Si el contenido no cabe, usá las flechas de la derecha. En Essentials 23.1, deslizar hacia la cámara cierra la isla.
+
+Antes de compartir pantalla, activá **Modo privado** en OpenChamber Island. La isla y Brief muestran solo estados y contadores. Para ver los detalles o responder, desactivalo en la misma pantalla. La preferencia se conserva aunque desconectes el hub y solo afecta a este provider.
+
+## Brief y Focus
 
 En **Brief**, tocá la tarjeta de OpenChamber para ver las sesiones y responder. Tocá la chincheta de una sesión activa o reciente para fijarla. Seguirá arriba aunque termine, incluso después de bloquear el teléfono. Tocá la misma chincheta para soltarla o elegí otra sesión. Deslizá hacia la derecha para volver a Brief.
 
-Al final de la lista en Brief están las **Cuotas restantes** de los proveedores configurados en el hub. Cada límite muestra el porcentaje disponible o el saldo informado y, si existe, el próximo reinicio en la hora del teléfono. Usá **Actualizar** para volver a consultarlas.
+En la parte superior de la lista tenés dos acciones:
+
+- **Focus**: elegí una sesión o un proyecto para filtrar la actividad, los resultados, los avisos y el resumen al desbloquear. Los permisos y las preguntas de todas las sesiones siguen visibles. El filtro se conserva al bloquear. Tocá **Quitar Focus** para volver a ver todo.
+- **Cuotas**: consultá el porcentaje disponible o el saldo de cada proveedor y, si existe, el próximo reinicio en la hora del teléfono. Tocá **Actualizar** para volver a consultarlas y **Ver sesiones** para regresar.
 
 <img src="docs/images/brief.png" width="350" alt="Tarjeta de OpenChamber en Brief con la sesión «Revisar el login» fijada">
 <img src="docs/images/quotas.png" width="350" alt="Porcentajes restantes de OpenAI y Anthropic y fechas de reinicio de los límites de cinco horas y siete días">
 
-**Desconectar** borra el acceso guardado en Android. Para invalidar el token también en el servidor, revocá el cliente en OpenChamber. Si el token vence, desconectá y volvé a conectar.
+Brief muestra si el hub está conectado o si hay un problema de acceso. **Desconectar** borra el acceso guardado en Android. Para invalidar el token también en el servidor, revocá el cliente en OpenChamber. Si el token vence, desconectá y volvé a conectar.
 
 ## Sesiones y resultados
 
 En **Ver sesiones** podés seguir el comando o archivo en uso y el tiempo transcurrido del turno. Debajo del proyecto y la máquina aparece el modelo. El porcentaje de contexto usa los tokens del último paso medido y la capacidad del modelo en ese proyecto. Si falta alguno de esos datos, se omite el porcentaje.
+
+Tocá el contador de agentes debajo de la sesión principal para ver los subagentes activos y los que terminaron en ese turno. Si la sesión principal queda en reposo, podés seguir viendo sus agentes activos. Las solicitudes pendientes se muestran aunque el grupo esté cerrado.
 
 El triángulo amarillo indica cinco minutos sin actividad observada o un comando `bash` o `shell` que lleva diez minutos en ejecución. El aviso es orientativo. Tocá el título para abrir el chat. Para interrumpir el turno, tocá el cuadrado rojo, revisá la sesión, el proyecto y la máquina, y confirmá con **Detener**. Los cambios hechos hasta ese momento se conservan. El contador, los avisos y el cuadrado requieren que el hub informe el inicio del turno. Las decisiones pendientes tienen prioridad.
 
@@ -33,8 +42,12 @@ Al desbloquear, una sola tarjeta agrupa las sesiones que terminaron y las solici
 
 **Recientes** guarda en memoria el último aviso de éxito o error de hasta diez sesiones. Tocá uno para leer la vista previa. Si aparece el total de archivos y líneas, tocalo para ver las rutas y el detalle por archivo.
 
-<img src="docs/images/sessions.png" width="350" alt="Dos sesiones con modelo, contexto y avisos amarillos por un comando largo y por inactividad">
+En un resultado con sesión, directorio e ID de mensaje, tocá **Respuesta rápida**. Escribí una instrucción de hasta 500 caracteres o tocá **Continuar** o **Reintentar** para llenar el campo con un texto editable. Solo **Enviar** inicia un turno nuevo. Si el resultado cambió o no se pudo confirmar el envío, revisá la sesión en OpenChamber.
+
+<img src="docs/images/sessions.png" width="350" alt="Lista de Brief con Focus, Cuotas, sesión fijada y contador de agentes">
+<img src="docs/images/agents.png" width="350" alt="Grupo expandido con un agente finalizado, otro activo y las flechas de desplazamiento a la derecha">
 <img src="docs/images/recap.png" width="350" alt="Resumen al desbloquear con un permiso pendiente, una sesión completada y otra con error">
+<img src="docs/images/reply.png" width="350" alt="Instrucción editable para reintentar el último paso antes de enviarla">
 <img src="docs/images/changes.png" width="350" alt="Resultado con líneas agregadas y eliminadas por archivo">
 
 ## HTTP en red local
@@ -48,14 +61,16 @@ Desde la 0.1.1, **Conectar por HTTP** acepta IP privadas, loopback, IPv6 local y
 - Un hub incluye sus máquinas. No hay conexión separada por máquina, soporte de relay, headers de proxy ni redirecciones.
 - Mientras Essentials mantiene el provider vinculado y el teléfono está desbloqueado, `/api/notifications/stream` avisa de cambios. Al conectar, recibir eventos o abrir la isla, se consulta `/api/sessions/status`. La app de configuración muestra una consulta puntual con **Actualizar**.
 - La lista expandida abre un WebSocket global solo mientras muestra sesiones en curso. Al abrirla, consulta el último mensaje de hasta seis sesiones para identificar herramientas que ya estaban en ejecución. El contador se actualiza en el teléfono. Si falta la actividad detallada, podés tocar **Actualizar**.
-- Al bloquear, apagar la pantalla o perder el host, se cierran las conexiones y se borra **Recientes**. Para el resumen se guarda la hora de bloqueo y para la sesión fijada, su ID. **Desconectar** borra ambos. No hay polling periódico ni foreground service. Las notificaciones con la pantalla apagada dependen de la app oficial y su configuración de push.
+- Al bloquear, apagar la pantalla o perder el host, se cierran las conexiones y se borra **Recientes**. Se guardan la hora de bloqueo, el ID de la sesión fijada y la selección de Focus (ID de sesión o SHA-256 del directorio completo, incluida la máquina). **Desconectar** borra esos datos. No hay polling periódico ni foreground service. Las notificaciones con la pantalla apagada dependen de la app oficial y su configuración de push.
 - Al desbloquear, además de recuperar el estado activo, se consultan hasta 200 sesiones recientes. Se incluye el último turno por sesión si el hub informa su resultado y `time.idle` dentro del intervalo. Puede faltar actividad si una máquina no responde o si hubo varios turnos en la misma sesión.
 - Al llegar al umbral del aviso amarillo, la isla comprueba las marcas de tiempo del último mensaje y sus herramientas. También usa la actividad en vivo mientras la lista está abierta. Fuera de ella, los avisos dependen de los datos que conserva el hub y se vuelven a comprobar al abrir.
 - Un permiso puede cambiar sin que el servidor emita un aviso. Antes de responder se verifican de nuevo la sesión, el directorio y la solicitud completa. Si el estado está incompleto o cambió, no se envía la respuesta.
 - **Detener** vuelve a consultar la sesión, el directorio, el estado y el inicio del turno antes de enviar `interrupt`. Si cambiaron o hay una solicitud pendiente, incluso una que la isla no reconoce, cancela el envío. La API interrumpe por sesión: un cambio de turno entre la última consulta y el POST sigue siendo posible. La app no reintenta el envío.
+- **Respuesta rápida** verifica la sesión, el directorio, el estado `idle`, la ausencia de solicitudes y los dos últimos mensajes (`idle` seguido del `assistant` del aviso en orden descendente). Si falta algún dato, cancela el envío. El POST a `/api/session/{id}/prompt` tampoco es atómico con la verificación y no se reintenta automáticamente.
 - Los avisos dependen de lo que emita el hub. El último resultado ocupa la celda durante 20 segundos. Al abrirlo, la isla pide el mensaje original si el aviso incluye su ID. Solo recupera saltos de línea si el texto coincide y respeta el recorte del aviso.
 - La isla consulta los cambios al abrir el resultado. Busca el mensaje y su prompt en hasta 200 mensajes, sin cruzar el inicio del turno. Si no puede asociarlos, omite el resumen. Por HTTP, los eventos, mensajes y diffs también viajan sin cifrar.
-- El catálogo de modelos se consulta al expandir, por directorio. Las cuotas se consultan solo en la lista de Brief, con hasta tres consultas simultáneas. Si un proveedor tarda más de 1,5 segundos o falla, los demás siguen disponibles.
+- Para agrupar agentes y recuperar el estado de una sesión fijada, la lista consulta hasta 200 sesiones recientes. Los agentes sin padre identificable se muestran por separado.
+- El catálogo de modelos se consulta al expandir, por directorio. Las cuotas se consultan solo al abrir **Cuotas** en Brief o actualizar esa página, con hasta tres consultas simultáneas. Si un proveedor tarda más de 1,5 segundos o falla, los demás siguen disponibles.
 
 ## Compilar
 
@@ -74,5 +89,7 @@ Los APK quedan en `app/build/outputs/apk/`. Debug y release aplican las mismas r
 Capturas de Android 17 arm64 con Essentials 23.1 y un hub de prueba. En el emulador se probaron las actualizaciones 0.1.3 → 0.2.0 → 0.2.1 → 0.3.0, la actividad de dos máquinas, el contador, Recientes, los cambios por archivo, Detener con un turno vigente y otro obsoleto, los permisos y las preguntas.
 
 En 0.3.0 se verificaron los cambios de modelo y contexto en vivo, las cuotas con un proveedor caído y su recuperación, la sesión fijada al terminar y al desbloquear, ambos avisos amarillos y el resumen con y sin solicitudes pendientes. Al apagar la pantalla se cerraron el SSE y el WebSocket. Al desbloquear volvió solo el SSE.
+
+La actualización 0.3.0 → 0.4.0 conservó la conexión, la autorización y la sesión fijada. Se probaron el teclado en la isla, el doble toque en **Enviar** (un POST), un cambio de turno desde otro cliente (cero POST), los agentes con el padre en reposo, Focus con un permiso externo, el modo privado, las cuotas, la reconexión y las flechas con fuente al 200 %.
 
 Falta probar las novedades con un hub real, medir el consumo en reposo y verificar Doze y la convivencia con Duo y Apple Music en hardware.

@@ -33,6 +33,16 @@ internal fun Pin(session: Session, pinned: Boolean, onPin: (Session?) -> Unit) {
 }
 
 @Composable
+internal fun Outcome(item: Completion) {
+    val (label, color) = when (item.outcome) {
+        "failed" -> R.string.failed to Red
+        "interrupted" -> R.string.interrupted to Muted
+        else -> R.string.completed to Green
+    }
+    Text(stringResource(label), color = color, fontSize = 13.sp)
+}
+
+@Composable
 internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onAsk: (Ask) -> Unit,
                        onDismiss: () -> Unit, onPin: ((Session?) -> Unit)?) {
     Column(Modifier.fillMaxWidth().background(Color(0xFF1C1D1F), RoundedCornerShape(16.dp))
@@ -48,15 +58,10 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
             }
         }
         for (item in recap.completed) {
-            val (label, color) = when (item.outcome) {
-                "failed" -> R.string.failed to Red
-                "interrupted" -> R.string.interrupted to Muted
-                else -> R.string.completed to Green
-            }
             Row(Modifier.fillMaxWidth().clickable { onOpen(item.id) }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(item.title, Modifier.weight(1f), fontSize = 14.sp)
-                Text(stringResource(label), color = color, fontSize = 13.sp)
+                Outcome(item)
             }
         }
         TextButton(onDismiss, Modifier.fillMaxWidth()) { Text(stringResource(R.string.dismiss_recap), color = Muted) }

@@ -2,6 +2,7 @@ package io.github.josuegalre.island
 
 import android.os.Bundle
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -12,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -84,6 +87,16 @@ class MainActivity : ComponentActivity() {
         var problem by remember { mutableStateOf<String?>(null) }
         var checking by remember { mutableStateOf(false) }
         var revision by remember { mutableIntStateOf(0) }
+        var privateMode by remember { mutableStateOf(connection.privateMode) }
+        var focus by remember { mutableStateOf(connection.focus) }
+        DisposableEffect(Unit) {
+            val changes = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+                focus = connection.focus
+                privateMode = connection.privateMode
+            }
+            connection.preferences.registerOnSharedPreferenceChangeListener(changes)
+            onDispose { connection.preferences.unregisterOnSharedPreferenceChangeListener(changes) }
+        }
         LaunchedEffect(saved, revision) {
             if (!saved) return@LaunchedEffect
             checking = true
@@ -150,7 +163,7 @@ class MainActivity : ComponentActivity() {
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(client?.url?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
+                Text(client?.url?.takeUnless { privateMode }?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
                     Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = {
                     connection.clear()
@@ -163,6 +176,14 @@ class MainActivity : ComponentActivity() {
         }
         problem?.let { Text(it, color = Red) }
         if (saved) {
+            Row(Modifier.toggleable(privateMode, role = Role.Switch) { connection.privateMode = it },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.private_mode), fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.private_hint), color = Muted, fontSize = 14.sp)
+                }
+                Switch(privateMode, onCheckedChange = null)
+            }
             if (!granted) Text("En Essentials, activá OpenChamber Island en Island → Island apps.", color = Muted)
             OutlinedButton(onClick = {
                 val island = Intent(Intent.ACTION_VIEW, Uri.parse("essentials://open/island")).setPackage(IslandSchema.DEFAULT_HOST_PACKAGE)
@@ -170,21 +191,25 @@ class MainActivity : ComponentActivity() {
                     ?: packageManager.getLaunchIntentForPackage(IslandSchema.DEFAULT_HOST_PACKAGE)
                 if (launch != null) startActivity(launch) else problem = "Instalá Essentials primero."
             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Abrir Essentials") }
-            Text(if (checking) "Actualizando…" else "Estado del hub", color = Muted, fontSize = 14.sp)
+            Text(when {
+                checking -> stringResource(R.string.connecting)
+                problem != null -> "Estado del hub"
+                else -> stringResource(R.string.connected)
+            }, color = Muted, fontSize = 14.sp)
             Surface(shape = RoundedCornerShape(30.dp), color = Color.Black) {
-                IslandPanel(board.copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) },
-                    hub = client, live = false,
+                IslandPanel(board.focused(focus).copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) },
+                    hub = client, live = false, privateMode = privateMode, focus = focus, onFocus = { connection.focus = it },
                     onStop = { session, start ->
                         try {
                             val current = requireNotNull(client)
-                            current.interrupt(session, start) { client === current && hasWindowFocus() }
+                            current.interrupt(session, start) { client === current && !privateMode && hasWindowFocus() }
                         } finally {
                             revision++
                         }
                     }) { session, ask, value ->
                     try {
                         val current = requireNotNull(client)
-                        current.reply(session, ask, value) { client === current && hasWindowFocus() }
+                        current.reply(session, ask, value) { client === current && !privateMode && hasWindowFocus() }
                     } finally {
                         revision++
                     }
@@ -199,6 +224,7 @@ private fun Demo() {
     var index by remember { mutableIntStateOf(0) }
     val mac = Session("demo", "Ajustar la isla compacta", "/openchamber-droplet", "aurora")
     val pc = Session("test", "Validar el login", "/web", "SV5")
+    val child = mac.copy(id = "agent", title = stringResource(R.string.demo_agent), parent = mac.id)
     val sessions = listOf(mac, pc)
     val start = remember { System.currentTimeMillis() - 83_000 }
     val demo = when (index) {
@@ -207,9 +233,10 @@ private fun Demo() {
         1 -> Board(sessions, listOf(Ask(pc.id, "b", "form", "¿En qué entorno corro las pruebas?",
             listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
                 Choice("Staging", "staging", stringResource(R.string.demo_staging))), allowCustom = true)))
-        2 -> Board(sessions, turns = mapOf(mac.id to Turn(start), pc.id to Turn(start - 300_000, retrying = true)),
+        2 -> Board(sessions + child, turns = mapOf(mac.id to Turn(start), child.id to Turn(start + 5_000),
+            pc.id to Turn(start - 300_000, retrying = true)),
             warnings = mapOf(pc.id to Warning.QUIET))
-        else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false))
+        else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false, "result"))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Vista previa · Sin conexión", Modifier.weight(1f), color = Muted, fontSize = 14.sp)
@@ -218,9 +245,13 @@ private fun Demo() {
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {
         key(index) {
             var pin by remember { mutableStateOf<Session?>(null) }
+            var focus by remember { mutableStateOf<Focus?>(null) }
             var showRecap by remember { mutableStateOf(index == 2) }
             val done = Completion("done", stringResource(R.string.demo_done), "succeeded", start)
-            IslandPanel(demo.copy(pinned = pin, models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))),
+            val agent = Completion("checked", stringResource(R.string.demo_agent_done), "succeeded", start + 20_000, mac.directory)
+            IslandPanel(demo.copy(pinned = pin, models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))).focused(focus),
+                demoAgents = listOf(ListedSession(agent.id, agent.title, mac.id, mac.directory, agent)),
+                focus = focus, onFocus = { focus = it }, onPrompt = { _, _ -> },
                 brief = index == 2, onPin = { pin = it }, onDismissRecap = { showRecap = false },
                 recap = if (showRecap) Recap(listOf(done), emptySet()) else null,
                 onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 },

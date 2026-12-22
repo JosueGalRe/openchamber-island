@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -19,6 +20,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -119,20 +121,22 @@ private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composa
         val step = scroll.viewportSize * 4 / 5
         scope.launch { scroll.animateScrollTo((scroll.value + direction * step).coerceIn(0, scroll.maxValue)) }
     }
-    Column(Modifier.fillMaxWidth().background(Color.Black)
+    val overflow = scroll.viewportSize > 0 && scroll.maxValue > 0
+    Row(Modifier.fillMaxWidth().background(Color.Black)
         .background(Brush.verticalGradient(listOf(Color.Black, tint.copy(alpha = .055f))))
-        .padding(bottom = padding)) {
-        Column(Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(scroll)
-            .padding(horizontal = padding).padding(top = 6.dp),
+        .padding(bottom = padding, start = padding, end = if (overflow) 4.dp else padding),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).heightIn(max = maxHeight).verticalScroll(scroll)
+            .padding(top = 6.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         // Essentials 23.1 consumes swipes and only forwards taps to the remote surface.
-        if (scroll.viewportSize > 0 && scroll.maxValue > 0) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = padding)) {
-                TextButton({ page(-1) }, Modifier.weight(1f), enabled = scroll.canScrollBackward) {
-                    Text(stringResource(R.string.scroll_up))
+        if (overflow) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconButton({ page(-1) }, Modifier.size(48.dp), enabled = scroll.canScrollBackward) {
+                    Icon(painterResource(R.drawable.chevron), stringResource(R.string.scroll_up), Modifier.rotate(180f))
                 }
-                TextButton({ page(1) }, Modifier.weight(1f), enabled = scroll.canScrollForward) {
-                    Text(stringResource(R.string.scroll_down))
+                IconButton({ page(1) }, Modifier.size(48.dp), enabled = scroll.canScrollForward) {
+                    Icon(painterResource(R.drawable.chevron), stringResource(R.string.scroll_down))
                 }
             }
         }
@@ -140,6 +144,7 @@ private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composa
 }
 
 private data class Stop(val session: Session, val startedAt: Long)
+private enum class Page { SESSIONS, FOCUS, QUOTAS, PROMPT }
 
 @Composable
 private fun activityLabel(tool: Tool?, retrying: Boolean): String {
@@ -175,7 +180,8 @@ private fun Elapsed(start: Long, offset: Long) {
 private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: (String) -> Unit,
                         onAsk: (Ask) -> Unit, onResult: (Finished) -> Unit, onStop: ((Stop) -> Unit)?,
                         models: Map<String, String>, brief: Boolean, onPin: (Session?) -> Unit,
-                        recap: Recap?, onDismissRecap: () -> Unit, onProgress: (ProgressEvent) -> Unit) {
+                        recap: Recap?, onDismissRecap: () -> Unit, onProgress: (ProgressEvent) -> Unit,
+                        focus: Focus?, onPage: (Page) -> Unit, demoAgents: List<ListedSession>) {
     val running = board.active.filter { session ->
         session.directory.isNotBlank() && board.pending.none { it.session == session.id }
     }
@@ -187,65 +193,125 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
             value = emptyMap()
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(board.summary, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-        TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
-    }
-    if (recap != null) RecapCard(recap, board, onOpen, onAsk, onDismissRecap, onPin.takeIf { brief })
     val pinned = board.pinned.takeIf { brief }
     val recent = board.recent.ifEmpty { listOfNotNull(board.latest) }
     val active = board.active
-    val entries = listOfNotNull(pinned) + active.filterNot { it.id == pinned?.id }
+    val overview by produceState(demoAgents, hub, board.turns, pinned?.id, revision) {
+        if (hub != null) value = if (board.turns.isEmpty() && pinned == null) emptyList() else hub.overview()
+    }
+    val agents = remember(board.turns, active, overview, focus) {
+        board.agents(overview.filter { focus == null || focus.matches(it.id, it.directory) })
+    }
+    val grouped = agents.values.flatten().map { it.id }.toSet() - board.pending.map { it.session }
+    var expanded by remember { mutableStateOf(setOf<String>()) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(board.summary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            if (hub != null) Text(stringResource(R.string.connected), color = Muted, fontSize = 13.sp)
+        }
+        TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
+    }
+    if (brief || focus != null) {
+        if (focus != null) {
+            val target = (active + recent.map { it.session } + listOfNotNull(pinned)).find(focus::matches)
+            if (target != null) Text(stringResource(R.string.focus_summary,
+                if (focus.project) target.project else target.title), color = Orange, fontSize = 14.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(if (focus == null) R.string.focus else R.string.focus_clear),
+                Modifier.weight(1f), accent = focus != null) { onPage(Page.FOCUS) }
+            if (brief) Action(stringResource(R.string.quota_short), Modifier.weight(1f)) { onPage(Page.QUOTAS) }
+        }
+    }
+    if (recap != null) RecapCard(recap, board, onOpen, onAsk, onDismissRecap, onPin.takeIf { brief })
+    // A parent can go idle while its background agents are still running.
+    val waiting = overview.distinctBy { it.id }.filter { item ->
+        item.id in agents && item.id != pinned?.id && active.none { it.id == item.id }
+    }.map { Session(it.id, it.title, it.directory, "") }
+    val roots = listOfNotNull(pinned) + active.filterNot { it.id == pinned?.id || it.id in grouped } + waiting
+    val byParent = active.filter { it.id in grouped && it.id != pinned?.id }.groupBy { it.parent }
+    val entries = roots.flatMap { root ->
+        if (root.id in expanded) listOf(root) + byParent[root.id].orEmpty() else listOf(root)
+    }
     for (entry in entries) {
         val requests = board.pending.filter { it.session == entry.id }
-        val idle = entry !in active
+        val idle = entry.id == pinned?.id && active.none { it.id == entry.id }
         val previous = recent.find { it.session.id == entry.id && idle }
+        val completion = if (idle) recap?.completed?.find { it.id == entry.id }
+            ?: overview.find { it.id == entry.id }?.completed else null
         val warning = board.warnings[entry.id]
         for (request in requests.ifEmpty { listOf(null) }) {
             if (request != null && recap?.requests?.contains(request.key) == true) continue
             val turn = board.turns[entry.id]
             val start = turn?.startedAt?.takeIf { request == null }
             key(entry.id, request?.key) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).clickable {
-                        if (request != null) onAsk(request) else if (previous != null) onResult(previous) else onOpen(entry.id)
-                    }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Image(painterResource(when {
-                            request != null -> R.drawable.hand
-                            warning != null -> R.drawable.warning
-                            previous != null -> if (previous.notice.failed) R.drawable.failure else R.drawable.success
-                            else -> R.drawable.cube
-                        }),
-                            null, Modifier.size(21.dp))
-                        Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(entry.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                if (start != null) Elapsed(start, board.clockOffset)
-                            }
-                            Text(listOf(entry.project, entry.machine).filter { it.isNotBlank() }.joinToString(" · "),
-                                color = Muted, fontSize = 13.sp)
-                            models[entry.id]?.let { Text(it, color = Muted, fontSize = 13.sp) }
-                            if (request != null) Text(request.title, color = Orange, fontSize = 13.sp)
-                            else if (idle) Text(previous?.notice?.message ?: stringResource(R.string.idle),
-                                color = if (previous?.notice?.failed == true) Red else Muted,
-                                fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            else {
-                                Crossfade(activityLabel(tools[entry.id], turn?.retrying == true),
-                                    animationSpec = tween(150), label = "Actividad") {
-                                    Text(it, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val indent = if (entry.id in grouped && entry.id != pinned?.id) 18.dp else 0.dp
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(start = indent)) {
+                    val controls = if (brief) 96.dp else 48.dp
+                    // Android scales sp nonlinearly. Measure at the actual title size.
+                    val titleSize = with(LocalDensity.current) { 15.sp.toDp() }
+                    val stacked = maxWidth < controls + 31.dp + titleSize * 9
+                    val details: @Composable (Modifier) -> Unit = { width ->
+                        Row(width.clickable {
+                            if (request != null) onAsk(request) else if (previous != null) onResult(previous) else onOpen(entry.id)
+                        }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Image(painterResource(when {
+                                request != null -> R.drawable.hand
+                                warning != null -> R.drawable.warning
+                                previous != null -> if (previous.notice.failed) R.drawable.failure else R.drawable.success
+                                completion?.outcome == "succeeded" -> R.drawable.success
+                                completion?.outcome == "failed" -> R.drawable.failure
+                                else -> R.drawable.cube
+                            }), null, Modifier.size(21.dp))
+                            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(entry.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                    if (!stacked && start != null) Elapsed(start, board.clockOffset)
                                 }
-                                if (warning != null) Text(stringResource(warning.label), color = Yellow, fontSize = 13.sp)
+                                Text(listOf(entry.project, entry.machine).filter { it.isNotBlank() }.joinToString(" · "),
+                                    color = Muted, fontSize = 13.sp)
+                                models[entry.id]?.let { Text(it, color = Muted, fontSize = 13.sp) }
+                                if (request != null) Text(request.title, color = Orange, fontSize = 13.sp)
+                                else if (idle) {
+                                    if (previous == null && completion != null) Outcome(completion)
+                                    else Text(previous?.notice?.message ?: stringResource(R.string.idle),
+                                        color = if (previous?.notice?.failed == true) Red else Muted,
+                                        fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                } else if (entry !in waiting) {
+                                    Crossfade(activityLabel(tools[entry.id], turn?.retrying == true),
+                                        animationSpec = tween(150), label = "Actividad") {
+                                        Text(it, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (warning != null) Text(stringResource(warning.label), color = Yellow, fontSize = 13.sp)
+                                }
                             }
                         }
                     }
-                    if (brief) Pin(entry, pinned?.id == entry.id, onPin)
-                    if (start != null && entry.directory.isNotBlank() && onStop != null) {
-                        IconButton(onClick = { onStop(Stop(entry, start)) }) {
-                            Icon(painterResource(R.drawable.stop),
-                                contentDescription = stringResource(R.string.stop_session, entry.title), tint = Red)
+                    Column {
+                        if (stacked) details(Modifier.fillMaxWidth())
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (!stacked) details(Modifier.weight(1f))
+                            else {
+                                Spacer(Modifier.weight(1f))
+                                if (start != null) Elapsed(start, board.clockOffset)
+                            }
+                            if (brief && entry !in waiting) Pin(entry, pinned?.id == entry.id, onPin)
+                            if (start != null && entry.directory.isNotBlank() && onStop != null) {
+                                IconButton(onClick = { onStop(Stop(entry, start)) }) {
+                                    Icon(painterResource(R.drawable.stop),
+                                        contentDescription = stringResource(R.string.stop_session, entry.title), tint = Red)
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+        val children = agents[entry.id] ?: continue
+        val open = entry.id in expanded
+        key(entry.id) {
+            AgentGroup(entry, children, open, onOpen) {
+                expanded = if (open) expanded - entry.id else expanded + entry.id
             }
         }
     }
@@ -264,7 +330,71 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
             if (brief) Pin(item.session, pinned?.id == item.session.id, onPin)
         }
     }
-    if (brief) Quotas(hub, revision)
+}
+
+@Composable
+private fun AgentGroup(parent: Session, children: List<ListedSession>, open: Boolean, onOpen: (String) -> Unit,
+                       onToggle: () -> Unit) {
+    val done = children.mapNotNull { it.completed }
+    val angle by animateFloatAsState(if (open) 180f else 0f, tween(150), label = "Agentes")
+    Row(Modifier.fillMaxWidth().clickable(onClick = onToggle).heightIn(min = 48.dp).padding(start = 18.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Icon(painterResource(R.drawable.chevron),
+            stringResource(if (open) R.string.collapse_agents else R.string.expand_agents, parent.title),
+            Modifier.rotate(angle), tint = Muted)
+        Text(pluralStringResource(R.plurals.agents, children.size, done.size, children.size),
+            color = Muted, fontSize = 14.sp)
+    }
+    if (open) for (item in done) {
+        Row(Modifier.fillMaxWidth().clickable { onOpen(item.id) }.heightIn(min = 48.dp).padding(start = 24.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(item.title, Modifier.weight(1f), fontSize = 14.sp)
+            Outcome(item)
+        }
+    }
+}
+
+@Composable
+private fun FocusPicker(board: Board, onFocus: (Focus) -> Unit) {
+    Text(stringResource(R.string.focus), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+    Text(stringResource(R.string.focus_hint), color = Muted, fontSize = 14.sp)
+    val options = (listOfNotNull(board.pinned) + board.active + board.recent.map { it.session }).distinctBy { it.id }
+    if (options.isEmpty()) Text(stringResource(R.string.focus_empty), fontSize = 14.sp)
+    for (session in options) {
+        Subject(session, null)
+        Text(session.machine, color = Muted, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(stringResource(R.string.focus_session), Modifier.weight(1f)) { onFocus(Focus(session.id)) }
+            if (session.directory.isNotBlank()) {
+                Action(stringResource(R.string.focus_project), Modifier.weight(1f)) {
+                    onFocus(Focus.forProject(session.directory))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickReply(target: Finished, onTextInput: (Boolean) -> Unit, onCancel: () -> Unit, onSend: (String) -> Unit) {
+    val preset = stringResource(if (target.notice.failed) R.string.retry_prompt else R.string.continue_prompt)
+    var text by remember(target) { mutableStateOf("") }
+    DisposableEffect(Unit) {
+        onTextInput(true)
+        onDispose { onTextInput(false) }
+    }
+    Subject(target.session, target.session.machine)
+    TextButton({ text = preset }) {
+        Text(stringResource(if (target.notice.failed) R.string.retry_action else R.string.continue_action))
+    }
+    OutlinedTextField(text, { if (it.length <= 500) text = it }, Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.instruction)) }, maxLines = 3,
+        supportingText = { Text("${text.length}/500") })
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Action(stringResource(R.string.cancel), Modifier.weight(1f), onClick = onCancel)
+        Button({ onSend(text) }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = text.isNotBlank()) {
+            Text(stringResource(R.string.send))
+        }
+    }
 }
 
 @Composable
@@ -299,12 +429,29 @@ internal fun IslandPanel(
     onPin: (Session?) -> Unit = {},
     onProgress: (ProgressEvent) -> Unit = {},
     onStop: (suspend (Session, Long) -> Unit)? = null,
+    focus: Focus? = null,
+    onFocus: (Focus?) -> Unit = {},
+    privateMode: Boolean = false,
+    onTextInput: (Boolean) -> Unit = {},
+    onPrompt: (suspend (Finished, String) -> Unit)? = null,
+    demoAgents: List<ListedSession> = emptyList(),
     demoChanges: List<FileChange>? = null,
     onReply: suspend (Session, Ask, String) -> Unit,
 ) {
+    if (privateMode) {
+        PanelBody(390.dp, padding, Color.White) {
+            Text(stringResource(R.string.private_mode), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(board.summary, color = Muted, fontSize = 15.sp)
+            Text(stringResource(R.string.private_locked), color = Muted, fontSize = 14.sp)
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
     val turnChanged = stringResource(R.string.turn_changed)
     val stopUnknown = stringResource(R.string.stop_unknown)
+    val promptUnknown = stringResource(R.string.prompt_unknown)
+    val promptChanged = stringResource(R.string.prompt_changed)
+    var page by remember { mutableStateOf(Page.SESSIONS) }
     // Keep one request pinned: an incoming event must never replace a button under a finger.
     var selected by remember { mutableStateOf(board.pending.firstOrNull()?.takeUnless { brief || recap?.requests?.contains(it.key) == true }) }
     var finished by remember { mutableStateOf(board.latest.takeIf { board.pending.isEmpty() && !brief }) }
@@ -342,6 +489,7 @@ internal fun IslandPanel(
         else -> Color.White
     }
     fun list() {
+        page = Page.SESSIONS
         selected = null
         finished = null
         stopping = null
@@ -359,6 +507,7 @@ internal fun IslandPanel(
             } catch (e: Exception) {
                 failed = true
                 feedback = when {
+                    page == Page.PROMPT -> if (e is TurnChanged || e is Incomplete) promptChanged else promptUnknown
                     e is TurnChanged -> turnChanged
                     stop != null -> stopUnknown
                     else -> e.explanation()
@@ -378,7 +527,7 @@ internal fun IslandPanel(
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Orange, onPrimary = Color.Black)) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
-            key(ask?.key, finished, stop) {
+            key(ask?.key, finished, stop, page) {
                 val maxHeight = if (ask?.kind == "form") 480.dp else 390.dp
                 PanelBody(maxHeight, padding, tint) {
                     if (board.problem != null) {
@@ -389,6 +538,26 @@ internal fun IslandPanel(
                             Text(it ?: "Enviando…", color = if (failed) Red else Green, fontWeight = FontWeight.SemiBold)
                         }
                         if (!sending) Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
+                    } else if (page == Page.FOCUS) {
+                        TextButton(onClick = ::list) { Text(stringResource(R.string.view_sessions)) }
+                        FocusPicker(board) { onFocus(it); list() }
+                    } else if (page == Page.QUOTAS) {
+                        var revision by remember { mutableIntStateOf(0) }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(onClick = ::list, modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.view_sessions))
+                            }
+                            TextButton(onClick = { revision++ }, modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.refresh), color = Muted)
+                            }
+                        }
+                        Quotas(hub, revision)
+                    } else if (page == Page.PROMPT && onPrompt != null) {
+                        val target = requireNotNull(finished)
+                        val sent = stringResource(R.string.sent)
+                        QuickReply(target, onTextInput, { page = Page.SESSIONS }) { text ->
+                            submit { onPrompt(target, text); sent }
+                        }
                     } else if (stop != null && onStop != null) {
                         val stopped = stringResource(R.string.stopped)
                         Text(stringResource(R.string.confirm_stop), fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
@@ -448,7 +617,14 @@ internal fun IslandPanel(
                                     }
                                 }
                             }
-                        } else Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.id) }
+                        } else {
+                            if (finished?.canPrompt == true && onPrompt != null && board.active.none { it.id == session.id }) {
+                                Action(stringResource(R.string.quick_reply), Modifier.fillMaxWidth(), accent = true) {
+                                    page = Page.PROMPT
+                                }
+                            }
+                            Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.id) }
+                        }
                         if (brief || recap != null || board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
                             TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.view_sessions), color = Muted)
@@ -466,7 +642,9 @@ internal fun IslandPanel(
                     } else {
                         SessionList(board, hub.takeIf { live }, onRefresh, onOpen, { selected = it }, { finished = it },
                             if (onStop == null) null else { target -> stopping = target },
-                            labels, brief, onPin, recap, onDismissRecap, onProgress)
+                            labels, brief, onPin, recap, onDismissRecap, onProgress, focus, {
+                                if (it == Page.FOCUS && focus != null) onFocus(null) else page = it
+                            }, demoAgents)
                     }
                 }
             }

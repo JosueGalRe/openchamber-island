@@ -14,6 +14,12 @@ import javax.crypto.spec.GCMParameterSpec
 class Connection(context: Context) {
     val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
     val configured get() = preferences.contains("hub")
+    internal var focus: Focus?
+        get() = preferences.getString("focus", null)?.let(::Focus)
+        set(value) = preferences.edit { putString("focus", value?.key) }
+    var privateMode: Boolean
+        get() = preferences.getBoolean("private", false)
+        set(value) = preferences.edit { putBoolean("private", value) }
     var pinned: String?
         get() = preferences.getString("pin", null)?.takeIf(identifier::matches)
         set(value) = preferences.edit { putString("pin", value) }
@@ -37,7 +43,7 @@ class Connection(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val encrypted = cipher.doFinal("${hub.url}\n${hub.token}".toByteArray())
-        check(preferences.edit().remove("pin").remove("lockedAt")
+        check(preferences.edit().remove("pin").remove("lockedAt").remove("focus")
             .putString("hub", Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)).commit())
     }
 
@@ -49,5 +55,5 @@ class Connection(context: Context) {
         return Hub(hubAddress(url), token)
     }
 
-    fun clear() = preferences.edit { clear() }
+    fun clear() = preferences.edit { remove("hub"); remove("pin"); remove("lockedAt"); remove("focus") }
 }
