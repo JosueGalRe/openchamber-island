@@ -15,6 +15,22 @@
     <string name="scroll_down">Bajar</string>
     <string name="connecting">Conectando al hub…</string>
     <string name="connected">Hub conectado</string>
+    <string name="hub_offline">Sin conexión con el hub.</string>
+    <string name="connected_lan">Hub conectado · LAN</string>
+    <string name="connected_tailscale">Hub conectado · Tailscale</string>
+    <string name="add_tailscale">Agregar Tailscale</string>
+    <string name="edit_tailscale">Configurar Tailscale</string>
+    <string name="tailscale_hint">La isla prefiere la red local. Si no encuentra el hub, usa esta dirección con el mismo token. Mantené Tailscale activo fuera de casa.</string>
+    <string name="tailscale_address">Dirección de Tailscale</string>
+    <string name="tailscale_example" translatable="false">http://100.64.0.1:4097</string>
+    <string name="invalid_tailscale">Usá otra URL del mismo hub con su IP de Tailscale o nombre .ts.net. Si usás HTTPS en la LAN, mantenelo acá.</string>
+    <string name="lan_required">Conectate a la red local para identificar el hub por primera vez.</string>
+    <string name="wrong_hub">No se pudo confirmar que sea el mismo hub. Revisá la dirección y activá Tailscale.</string>
+    <string name="tailscale_save_error">No se pudo guardar la dirección.</string>
+    <string name="remove_tailscale_hint">Para volver a usar solo la red local, borrá la dirección y tocá Quitar.</string>
+    <string name="remove_tailscale">Quitar</string>
+    <string name="save_http">Guardar con HTTP</string>
+    <string name="save">Guardar</string>
     <string name="connected_idle">Conectado · Sin actividad</string>
     <string name="private_mode">Modo privado</string>
     <string name="private_hint">Mostrá solo el estado y los contadores en la isla y Brief al compartir pantalla.</string>

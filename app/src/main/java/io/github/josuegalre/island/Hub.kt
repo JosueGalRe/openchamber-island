@@ -52,6 +52,15 @@ private fun InetAddress.isLocalHub(): Boolean {
     else (bytes[0].toInt() and 0xfe) == 0xfc
 }
 
+internal fun tailscaleAddress(input: String, primary: HttpUrl): HttpUrl {
+    val url = hubAddress(input)
+    require(url != primary && (!primary.isHttps || url.isHttps))
+    val host = url.host
+    require(host.endsWith(".ts.net") || host.startsWith("fd7a:115c:a1e0:") ||
+        (host.startsWith("100.") && host.all { it.isDigit() || it == '.' } && isLocalHost(host)))
+    return url
+}
+
 private fun isLocalHost(host: String): Boolean {
     // HttpUrl has already parsed IPv6 literals. Never resolve a hostname on the UI thread.
     if (':' in host) return InetAddress.getByName(host).isLocalHub()
@@ -161,6 +170,20 @@ class Hub(val url: HttpUrl, val token: String) {
     }
 
     suspend fun status() = parseStatus(json("api/sessions/status"))
+
+    internal companion object {
+        suspend fun serverId(url: HttpUrl) = Hub(url, "").displayData("health")
+            ?.text("serverId")?.takeIf(identifier::matches)
+    }
+
+    internal suspend fun tailscaleCandidate(): HttpUrl? =
+        displayData("api/client-auth/connection/candidates")?.get("candidates")
+            ?.takeIf { it.isJsonArray }?.asJsonArray?.firstNotNullOfOrNull {
+                val candidate = it.takeIf { entry -> entry.isJsonObject }?.asJsonObject ?: return@firstNotNullOfOrNull null
+                val address = candidate.text("url") ?: return@firstNotNullOfOrNull null
+                if (candidate.text("type") != "lan") return@firstNotNullOfOrNull null
+                runCatching { tailscaleAddress(address, url) }.getOrNull()
+            }
 
     // Bound optional lookups and keep their failures out of the stream's connection state.
     private suspend fun displayData(path: String, directory: String? = null,

@@ -26,6 +26,7 @@ import com.sameerasw.island.sdk.compose.ComposeIslandProviderService
 import com.sameerasw.island.sdk.compose.islandSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.random.Random
 
 private const val ITEM = "sessions"
@@ -141,7 +142,7 @@ class IslandService : ComposeIslandProviderService() {
         }
         if (watch?.isActive == true) return
         watch = main.launch {
-            val client = try {
+            val routes = try {
                 withContext(Dispatchers.IO) { connection.read() } ?: return@launch
             } catch (e: CancellationException) {
                 throw e
@@ -150,14 +151,13 @@ class IslandService : ComposeIslandProviderService() {
                 publish()
                 return@launch
             }
-            hub = client
             board = Board(problem = getString(R.string.connecting))
             publish()
-            monitor(client)
+            monitor(routes)
         }
     }
 
-    private suspend fun monitor(client: Hub) = coroutineScope {
+    private suspend fun monitor(routes: HubRoutes) = coroutineScope {
         val updates = Channel<Unit>(Channel.CONFLATED)
         var notice: ResultNotice? = null
         var history = emptyList<ResultNotice>()
@@ -166,15 +166,34 @@ class IslandService : ComposeIslandProviderService() {
         val checks = mutableMapOf<String, Job>()
         val unlockedAt = System.currentTimeMillis()
         var recheck = false
+        var loading: Job? = null
+        var retries = 0
         refresh = {
             recheck = true
             updates.trySend(Unit)
         }
-        launch {
+        fun disconnected(message: String) {
+            hub = null
+            loading?.cancel()
+            retries = 0
+            streamProblem = message
+            checks.values.forEach { it.cancel() }
+            checks.clear()
+            board = board.copy(problem = message)
+            publish()
+        }
+        suspend fun stream(online: Boolean) {
+            if (!online) {
+                disconnected(getString(R.string.hub_offline))
+                return
+            }
+            if (hub != null) disconnected(getString(R.string.connecting))
             var retry = 2_000L
             while (isActive) {
                 val started = SystemClock.elapsedRealtime()
                 try {
+                    val client = routes.select()
+                    hub = client
                     client.events().collect { update ->
                         streamProblem = null
                         if (update.notice != null) {
@@ -193,22 +212,16 @@ class IslandService : ComposeIslandProviderService() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    streamProblem = e.explanation()
-                    checks.values.forEach { it.cancel() }
-                    checks.clear()
-                    board = board.copy(problem = streamProblem)
-                    publish()
-                    if (e is HttpFailure && e.code in listOf(401, 403)) return@launch
+                    disconnected(e.explanation())
+                    if (e is HttpFailure && e.code in listOf(401, 403)) return
                 }
                 if (SystemClock.elapsedRealtime() - started >= 60_000) retry = 2_000L
                 delay(retry + Random.nextLong(500))
                 retry = (retry * 2).coerceAtMost(60_000L)
             }
         }
-        var retries = 0
-        for (signal in updates) {
-            delay(180)
-            updates.tryReceive()
+        launch { connection.networks(routes).collectLatest { stream(it) } }
+        suspend fun snapshot(client: Hub) {
             try {
                 val previousNotice = notice
                 val previousHistory = history
@@ -221,7 +234,7 @@ class IslandService : ComposeIslandProviderService() {
                 } else null
                 if (previousNotice != notice || previousHistory != history || pin != connection.pinned) {
                     refresh()
-                    continue
+                    return
                 }
                 if (missed != null) {
                     connection.lockedAt = 0
@@ -267,6 +280,13 @@ class IslandService : ComposeIslandProviderService() {
                 }
             }
             publish()
+        }
+        for (signal in updates) {
+            delay(180)
+            updates.tryReceive()
+            val client = hub ?: continue
+            loading = launch { snapshot(client) }
+            loading.join()
         }
     }
 

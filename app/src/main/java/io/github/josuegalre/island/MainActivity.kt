@@ -31,9 +31,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.sameerasw.island.sdk.HostGrantStore
 import com.sameerasw.island.sdk.IslandSchema
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
+import okhttp3.HttpUrl
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -82,6 +86,8 @@ class MainActivity : ComponentActivity() {
         var url by remember { mutableStateOf("") }
         var secret by remember { mutableStateOf("") }
         var saved by remember { mutableStateOf(connection.configured) }
+        var routes by remember { mutableStateOf<HubRoutes?>(null) }
+        var editTailscale by remember { mutableStateOf(false) }
         var client by remember { mutableStateOf<Hub?>(null) }
         var board by remember { mutableStateOf(Board()) }
         var problem by remember { mutableStateOf<String?>(null) }
@@ -99,18 +105,36 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(saved, revision) {
             if (!saved) return@LaunchedEffect
-            checking = true
-            try {
-                val hub = client ?: withContext(Dispatchers.IO) { requireNotNull(connection.read()) }
-                client = hub
-                board = hub.board(null)
-                problem = null
+            val configured = try {
+                routes ?: withContext(Dispatchers.IO) { requireNotNull(connection.read()) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 problem = e.explanation()
-            } finally {
-                checking = false
+                return@LaunchedEffect
+            }
+            routes = configured
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                connection.networks(configured).collectLatest { online ->
+                    client = null
+                    if (!online) {
+                        problem = getString(R.string.hub_offline)
+                        return@collectLatest
+                    }
+                    checking = true
+                    try {
+                        val hub = configured.select()
+                        board = hub.board(null)
+                        client = hub
+                        problem = null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        problem = e.explanation()
+                    } finally {
+                        checking = false
+                    }
+                }
             }
         }
         if (!saved) {
@@ -142,8 +166,9 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Incomplete) {
                             // Authentication succeeded; the hub is still loading its machines.
                         }
-                        withContext(Dispatchers.IO) { connection.save(hub) }
-                        client = hub
+                        val configured = HubRoutes(hub)
+                        withContext(Dispatchers.IO) { connection.save(configured, replaceHub = true) }
+                        routes = configured
                         saved = true
                     } catch (e: CancellationException) {
                         throw e
@@ -163,10 +188,12 @@ class MainActivity : ComponentActivity() {
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(client?.url?.takeUnless { privateMode }?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
+                Text((client?.url ?: routes?.primary?.url)?.takeUnless { privateMode }
+                    ?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
                     Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = {
                     connection.clear()
+                    routes = null
                     client = null
                     board = Board()
                     problem = null
@@ -174,7 +201,7 @@ class MainActivity : ComponentActivity() {
                 }, enabled = !checking) { Text("Desconectar", color = Red) }
             }
         }
-        problem?.let { Text(it, color = Red) }
+        if (!saved) problem?.let { Text(it, color = Red) }
         if (saved) {
             Row(Modifier.toggleable(privateMode, role = Role.Switch) { connection.privateMode = it },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -184,6 +211,18 @@ class MainActivity : ComponentActivity() {
                 }
                 Switch(privateMode, onCheckedChange = null)
             }
+            val configured = routes
+            if (configured != null && !privateMode) {
+                OutlinedButton(onClick = { editTailscale = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(if (configured.tailscale == null) R.string.add_tailscale else R.string.edit_tailscale))
+                }
+                if (editTailscale) TailscaleDialog(configured, client, { editTailscale = false }) {
+                    editTailscale = false
+                    routes = it
+                    client = null
+                    revision++
+                }
+            }
             if (!granted) Text("En Essentials, activá OpenChamber Island en Island → Island apps.", color = Muted)
             OutlinedButton(onClick = {
                 val island = Intent(Intent.ACTION_VIEW, Uri.parse("essentials://open/island")).setPackage(IslandSchema.DEFAULT_HOST_PACKAGE)
@@ -192,12 +231,15 @@ class MainActivity : ComponentActivity() {
                 if (launch != null) startActivity(launch) else problem = "Instalá Essentials primero."
             }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Abrir Essentials") }
             Text(when {
-                checking -> stringResource(R.string.connecting)
                 problem != null -> "Estado del hub"
+                client == null -> stringResource(R.string.connecting)
+                configured?.tailscale != null && !privateMode -> stringResource(
+                    if (client?.url == configured.tailscale) R.string.connected_tailscale else R.string.connected_lan)
                 else -> stringResource(R.string.connected)
             }, color = Muted, fontSize = 14.sp)
             Surface(shape = RoundedCornerShape(30.dp), color = Color.Black) {
-                IslandPanel(board.focused(focus).copy(problem = problem), onRefresh = { revision++ }, onOpen = { openSession(it) },
+                val visible = if (client != null) board.focused(focus) else Board(problem = problem ?: stringResource(R.string.connecting))
+                IslandPanel(visible, onRefresh = { revision++ }, onOpen = { openSession(it) },
                     hub = client, live = false, privateMode = privateMode, focus = focus, onFocus = { connection.focus = it },
                     onStop = { session, start ->
                         try {
@@ -216,6 +258,78 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } else Demo()
+    }
+
+    @Composable
+    private fun TailscaleDialog(routes: HubRoutes, current: Hub?, dismiss: () -> Unit, saved: (HubRoutes) -> Unit) {
+        val scope = rememberCoroutineScope()
+        var candidate by remember { mutableStateOf<HttpUrl?>(null) }
+        var input by remember { mutableStateOf(routes.tailscale?.toString()) }
+        var error by remember { mutableIntStateOf(0) }
+        var saving by remember { mutableStateOf(false) }
+        LaunchedEffect(current) {
+            if (input == null) candidate = current?.tailscaleCandidate()
+        }
+        val address = input ?: candidate?.toString().orEmpty()
+        val url = remember(address) { runCatching { tailscaleAddress(address, routes.primary.url) }.getOrNull() }
+        val remove = address.isBlank() && routes.tailscale != null
+        AlertDialog(
+            onDismissRequest = { if (!saving) dismiss() },
+            title = { Text(stringResource(R.string.edit_tailscale)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.tailscale_hint))
+                    OutlinedTextField(address, { input = it; error = 0 }, Modifier.fillMaxWidth(),
+                        enabled = !saving, singleLine = true, isError = error != 0,
+                        label = { Text(stringResource(R.string.tailscale_address)) },
+                        placeholder = { Text(stringResource(R.string.tailscale_example)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                    if (error != 0) Text(stringResource(error), color = Red)
+                    if (url?.isHttps == false) Text(stringResource(R.string.http_warning), color = Orange, fontSize = 14.sp)
+                    if (routes.tailscale != null) Text(stringResource(R.string.remove_tailscale_hint), color = Muted)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !saving && (remove || address.isNotBlank()), onClick = {
+                    saving = true
+                    scope.launch {
+                        try {
+                            val next = when {
+                                remove -> HubRoutes(routes.primary)
+                                url == null -> { error = R.string.invalid_tailscale; return@launch }
+                                else -> {
+                                    val id = routes.serverId ?: Hub.serverId(routes.primary.url)
+                                    if (id == null) { error = R.string.lan_required; return@launch }
+                                    if (url != candidate && Hub.serverId(url) != id) {
+                                        error = R.string.wrong_hub
+                                        return@launch
+                                    }
+                                    HubRoutes(routes.primary, url, id)
+                                }
+                            }
+                            withContext(Dispatchers.IO) { connection.save(next) }
+                            saved(next)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            error = R.string.tailscale_save_error
+                        } finally {
+                            saving = false
+                        }
+                    }
+                }) {
+                    Text(stringResource(when {
+                        saving -> R.string.verifying
+                        remove -> R.string.remove_tailscale
+                        url?.isHttps == false -> R.string.save_http
+                        else -> R.string.save
+                    }))
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !saving, onClick = dismiss) { Text(stringResource(R.string.cancel)) }
+            }
+        )
     }
 }
 

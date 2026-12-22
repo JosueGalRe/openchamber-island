@@ -11,6 +11,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
@@ -110,6 +111,110 @@ class HubTest {
         assertTrue(LocalDns.lookup("192.168.1.2").single().isSiteLocalAddress)
         assertThrows(UnknownHostException::class.java) { LocalDns.lookup("8.8.8.8") }
         assertThrows(UnknownHostException::class.java) { LocalDns.lookup("2001:db8::1") }
+    }
+
+    @Test fun loadsSingleAddressSettingsAndRoundTripsTheOptionalRoute() = runBlocking {
+        val legacy = "http://192.168.1.20:4097/\noc_client_qa".toByteArray()
+        val original = HubRoutes.decode(legacy)
+        assertArrayEquals(legacy, original.encode())
+        assertSame(original.primary, original.select())
+        val tail = tailscaleAddress("http://100.92.0.1:4097", original.primary.url)
+        val updated = HubRoutes.decode(HubRoutes(original.primary, tail, "qa").encode())
+        assertEquals(tail, updated.tailscale)
+        assertEquals("qa", updated.serverId)
+        assertEquals(original.primary.token, updated.primary.token)
+        assertArrayEquals(legacy, HubRoutes(updated.primary).encode())
+    }
+
+    @Test fun restrictsAlternateAddressesToTailscaleAndPreservesHttps() {
+        val lan = hubAddress("http://hub.local")
+        for (host in listOf("100.64.0.1", "100.127.255.254", "[fd7a:115c:a1e0::1]", "hub.tail.ts.net")) {
+            val input = "http://$host:4097/oc"
+            assertEquals(hubAddress(input), tailscaleAddress(input, lan))
+        }
+        for (input in listOf("http://100.63.1.1", "https://100.128.0.1", "http://192.168.1.2",
+            "http://[fd00::1]", "https://evil.test", "http://name.ts.net.example", "https://100.70.0.1@host.ts.net",
+            "http://100.90.0.1?secret=1", "http://100.90.0.1#part")) {
+            assertThrows(input, IllegalArgumentException::class.java) { tailscaleAddress(input, lan) }
+        }
+        val https = hubAddress("https://hub.local")
+        assertThrows(IllegalArgumentException::class.java) { tailscaleAddress("http://100.64.0.1", https) }
+        assertEquals("hub.tail.ts.net", tailscaleAddress("https://hub.tail.ts.net", https).host)
+    }
+
+    @Test fun suggestsOnlyADirectTailscaleCandidate() = runBlocking {
+        MockWebServer().use { server ->
+            server.serve("""{"candidates":[null,{"type":"lan","url":"http://10.1.1.1"},
+                {"type":"relay","url":"https://relay.ts.net"},{"type":"lan","url":"http://100.80.0.1:4097"}]}""")
+            assertEquals(hubAddress("http://100.80.0.1:4097"), Hub(server.url("/hub"), "test").tailscaleCandidate())
+            assertEquals("/hub/api/client-auth/connection/candidates", server.next().path)
+        }
+    }
+
+    @Test fun changingRoutesWhileCheckingAPermissionCancelsTheReply() = runBlocking {
+        MockWebServer().use { server ->
+            val routes = HubRoutes(Hub(server.url("/lan"), "test"), server.url("/tail"), "qa")
+            val health = """{"serverId":"qa"}"""
+            server.serve(health, "{}", health, detail, nodes, status)
+            val previous = routes.select()
+            val current = routes.select()
+            assertEquals("/tail", current.url.encodedPath)
+            try {
+                previous.reply(session, parse(status).pending.first(), "once") { previous === current }
+                fail("Expected a stale connection")
+            } catch (_: Changed) {}
+            assertEquals(6, server.requestCount)
+            repeat(6) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    @Test fun switchesOnlyAfterAnAnonymousIdentityCheckAndPrefersLanOnReturn() = runBlocking {
+        MockWebServer().use { lan -> MockWebServer().use { tail ->
+            val routes = HubRoutes(Hub(lan.url("/hub"), "test"), tail.url("/ts"), "qa")
+            val match = """{"serverId":"qa"}"""
+            lan.enqueue(MockResponse().setResponseCode(503))
+            tail.serve(match, busy)
+            val remote = routes.select()
+            remote.status()
+            assertNull(lan.next().getHeader("Authorization"))
+            val probe = tail.next()
+            assertEquals("/ts/health", probe.path)
+            assertNull(probe.getHeader("Authorization"))
+            assertEquals("Bearer test", tail.next().getHeader("Authorization"))
+
+            lan.serve(match)
+            lan.enqueue(MockResponse().setResponseCode(401))
+            val local = routes.select()
+            assertEquals(routes.primary.url, local.url)
+            try {
+                local.status()
+                fail("Expected authentication failure")
+            } catch (e: HttpFailure) {
+                assertEquals(401, e.code)
+            }
+            assertEquals(2, tail.requestCount)
+            assertEquals("/hub/health", lan.next().path)
+            assertEquals("/hub/api/sessions/status", lan.next().path)
+        } }
+    }
+
+    @Test fun unrelatedOrUnidentifiedMachinesReceiveNoCredentialsOrPosts() = runBlocking {
+        MockWebServer().use { lan -> MockWebServer().use { tail ->
+            val routes = HubRoutes(Hub(lan.url("/"), "test"), tail.url("/"), "qa")
+            lan.serve("""{"serverId":"other"}""")
+            tail.serve("""{"status":"ok"}""")
+            try {
+                routes.select()
+                fail("Expected both routes to be rejected")
+            } catch (_: IOException) {}
+            for (server in listOf(lan, tail)) {
+                assertEquals(1, server.requestCount)
+                val probe = server.next()
+                assertEquals("GET", probe.method)
+                assertEquals("/health", probe.path)
+                assertNull(probe.getHeader("Authorization"))
+            }
+        } }
     }
 
     private fun MockWebServer.serve(vararg bodies: String) {

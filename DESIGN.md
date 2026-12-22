@@ -41,6 +41,9 @@
    Nest agents below their parent with a disclosure and a completed count.
    In a result, open a separate editor for quick replies. Presets fill the
    field; only Enviar submits. Hide details and actions in private mode.
+   In setup, show the active route beside the connection status. Edit the
+   optional Tailscale URL in a Material 3 dialog with the same outlined field,
+   HTTP warning and text actions as setup. Hide addresses in private mode.
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options

@@ -56,6 +56,18 @@ Desde la 0.1.1, **Conectar por HTTP** acepta IP privadas, loopback, IPv6 local y
 
 **HTTP transmite las credenciales y el contenido sin cifrar y no verifica la identidad del hub.** Al desbloquear, la app puede reconectarse a la misma IP en otra red. Preferí HTTPS o una VPN de confianza. Si usás una IP de la LAN, desconectá el hub antes de cambiar a una red que no controlás.
 
+## LAN y Tailscale
+
+Si ya conectaste la isla por la LAN, instalá la 0.4.1 encima de la versión anterior. No hace falta desconectar el hub.
+
+1. Con el hub accesible por la LAN y el modo privado apagado, tocá **Agregar Tailscale**. La primera vez, la app necesita leer el `serverId` del hub desde su dirección principal.
+2. Revisá la dirección que anuncia OpenChamber o ingresá la URL del mismo hub, por ejemplo `http://100.64.0.1:4097` o `https://hub.ejemplo.ts.net`. Se admiten IP de Tailscale IPv4 e IPv6 y nombres `.ts.net`. Si la principal usa HTTPS, la segunda también debe usarlo. Para verificar una dirección manual, activá Tailscale en el teléfono.
+3. Tocá **Guardar** o **Guardar con HTTP**. Fuera de casa, mantené Tailscale activo y permití que OpenChamber Island use la VPN. La configuración muestra la ruta activa. Para quitarla, abrí **Configurar Tailscale**, borrá la dirección y tocá **Quitar**.
+
+Al conectar, cambiar de red o recuperar el stream, la isla consulta `/health` sin credenciales. Prefiere la LAN y prueba Tailscale si la primera dirección no responde o devuelve otro `serverId`. Solo usa el token en la ruta seleccionada. Las dos direcciones y el identificador se guardan cifrados junto al token. El identificador ayuda a distinguir máquinas que usan la misma IP privada, pero es público y no sustituye la autenticación de HTTPS.
+
+El cambio de ruta cancela las lecturas de la conexión anterior. Se mantiene un solo SSE sin sondeos periódicos ni reenvío automático de acciones. Si el hub rechaza el token, revisá el acceso. Sin una segunda dirección, la conexión sigue funcionando sin exigir `/health`.
+
 ## Alcance de la v0
 
 - Un hub incluye sus máquinas. No hay conexión separada por máquina, soporte de relay, headers de proxy ni redirecciones.
@@ -91,5 +103,7 @@ Capturas de Android 17 arm64 con Essentials 23.1 y un hub de prueba. En el emula
 En 0.3.0 se verificaron los cambios de modelo y contexto en vivo, las cuotas con un proveedor caído y su recuperación, la sesión fijada al terminar y al desbloquear, ambos avisos amarillos y el resumen con y sin solicitudes pendientes. Al apagar la pantalla se cerraron el SSE y el WebSocket. Al desbloquear volvió solo el SSE.
 
 La actualización 0.3.0 → 0.4.0 conservó la conexión, la autorización y la sesión fijada. Se probaron el teclado en la isla, el doble toque en **Enviar** (un POST), un cambio de turno desde otro cliente (cero POST), los agentes con el padre en reposo, Focus con un permiso externo, el modo privado, las cuotas, la reconexión y las flechas con fuente al 200 %.
+
+En la actualización 0.4.0 → 0.4.1 se conservaron el acceso y la autorización de Essentials. Con dos direcciones de un hub de prueba se verificaron el cambio de Wi‑Fi a LTE y de vuelta, la pérdida de la LAN con la isla abierta, un permiso por la segunda dirección y el rechazo de un `serverId` distinto sin enviar el token. Se mantuvo un solo SSE y se cerraron el SSE y el WebSocket al bloquear. La segunda dirección se simuló dentro de `android-qa`; queda probar el túnel real en el Pixel.
 
 Falta probar las novedades con un hub real, medir el consumo en reposo y verificar Doze y la convivencia con Duo y Apple Music en hardware.
