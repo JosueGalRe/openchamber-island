@@ -49,12 +49,15 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
         .padding(horizontal = 14.dp).padding(top = 12.dp)) {
         Text(stringResource(R.string.recap), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         for (ask in board.pending.filter { it.key in recap.requests }) {
+            val session = board.sessions.find { it.id == ask.session } ?: continue
             Row(Modifier.fillMaxWidth().clickable { onAsk(ask) }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val session = board.sessions.find { it.id == ask.session }
-                Text(session?.title ?: ask.session, Modifier.weight(1f), fontSize = 14.sp)
+                Column(Modifier.weight(1f)) {
+                    Text(session.title, fontSize = 14.sp)
+                    Text(session.origin, color = Muted, fontSize = 13.sp)
+                }
                 Text(ask.title, color = Orange, fontSize = 13.sp)
-                if (session != null && !session.standalone && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
+                if (!session.standalone && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
             }
         }
         for (item in recap.completed) {

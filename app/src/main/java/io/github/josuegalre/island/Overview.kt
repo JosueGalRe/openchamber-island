@@ -57,6 +57,15 @@ internal data class Recap(val completed: List<Completion>, val requests: Set<Str
 }
 
 internal fun JsonObject.directory() = obj("location")?.text("directory") ?: text("directory").orEmpty()
+internal fun JsonObject.archived() = obj("time")?.number("archived") != null
+internal fun JsonObject.workDone() = obj("metadata")?.obj("openchamber")?.obj("work")?.text("state") == "done"
+internal fun JsonObject.sessionTitle(listing: List<ListedSession>? = null): String {
+    val id = text("id")
+    text("title")?.takeUnless { it == id }?.let { return it }
+    val dir = directory()
+    return listing?.firstOrNull { it.id == id && it.directory == dir }?.title
+        ?: projectName(dir).ifBlank { "OpenChamber" }
+}
 
 internal fun JsonObject.parentId(): String? {
     val link = obj("metadata")?.obj("openchamber")
@@ -70,10 +79,11 @@ internal data class ListedSession(val id: String, val title: String, val parent:
 internal fun listedSessions(page: JsonObject): List<ListedSession> =
     page["data"]?.takeIf { it.isJsonArray }?.asJsonArray?.mapNotNull { entry ->
         val session = entry.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+        if (session.archived()) return@mapNotNull null
         val id = session.text("id")?.takeIf(identifier::matches) ?: return@mapNotNull null
         val at = session.obj("time")?.number("idle")
         val outcome = session.text("outcome")
-        val title = session.text("title") ?: id
+        val title = session.sessionTitle()
         val directory = session.directory()
         val done = if (at != null && at > 0 && outcome != null && outcome in listOf("succeeded", "failed", "interrupted"))
             Completion(id, title, outcome, at, directory) else null

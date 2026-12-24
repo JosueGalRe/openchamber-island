@@ -437,6 +437,182 @@ class HubTest {
         }
     }
 
+    @Test fun stalePagesDoNotCountDeletedArchivedOrInactiveSessions() = runBlocking {
+        val snapshot = """{"complete":true,"sessions":{"ses_old":{"status":"idle"},"ses_archived":{"status":"busy"},
+            "ses_gone":{"status":"idle"}},"pending":{}}"""
+        val pages = """{"pages":[
+            {"sessionID":"ses_gone","callID":"one","status":"open"},
+            {"sessionID":"ses_gone","callID":"two","status":"open"},
+            {"sessionID":"ses_archived","callID":"three","status":"open"},
+            {"sessionID":"ses_old","callID":"four","status":"open"},
+            {"sessionID":"ses_inactive","callID":"page1","status":"open"}]}"""
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = when (request.path) {
+                    "/api/sessions/status" -> MockResponse().setBody(snapshot)
+                    "/api/openchamber/render/later" -> MockResponse().setBody(pages)
+                    "/api/session/ses_inactive" -> MockResponse().setBody(detail.replace("ses_1", "ses_inactive"))
+                    "/api/session/ses_inactive/message?order=desc&limit=50" ->
+                        MockResponse().setBody("""{"data":[${render("root = Stack([Input(\"a\")])", later = true)}]}""")
+                    "/api/session/ses_archived", "/api/session/ses_old" -> {
+                        val id = request.path!!.substringAfterLast('/')
+                        val time = if (id == "ses_archived") """{"archived":100}""" else """{"idle":100}"""
+                        MockResponse().setBody("""{"data":{"id":"$id","title":"Old","location":{"directory":"/app"},"time":$time}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            val board = Hub(server.url("/"), "test").board(null, refreshQuestions = true)
+            assertEquals("Sin sesiones activas", board.summary)
+            assertTrue(board.pending.isEmpty())
+            assertTrue(board.active.isEmpty())
+            assertTrue(board.turns.isEmpty())
+            val paths = List(server.requestCount) { server.next().path }
+            assertEquals(1, paths.count { it == "/api/session/ses_gone" })
+            assertFalse(paths.any { it!!.contains("ses_inactive") || it.contains("ses_archived/message") })
+        }
+    }
+
+    @Test fun verifiedPagesSurviveIdleButNotArchiveOrRemovalFromTheSnapshot() = runBlocking {
+        val tool = render("root = Stack([Input(\"name\")])", later = true)
+        val entry = """{"sessionID":"ses_1","callID":"page1","status":"open"}"""
+        val row = json(detail).obj("data")!!
+        var snapshot = idle
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/sessions/status" -> snapshot
+                    "/api/session?limit=200" -> """{"data":[$row]}"""
+                    "/api/session/ses_1" -> """{"data":$row}"""
+                    "/api/openchamber/nodes" -> nodes
+                    "/api/openchamber/render/later" -> """{"pages":[$entry,${entry.replace("page1", "page2")}]}"""
+                    "/api/session/ses_1/message?order=desc&limit=50" -> """{"data":[$tool,${tool.toString().replace("page1", "page2")}]}"""
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val hub = Hub(server.url("/"), "test")
+            val board = hub.board(null, refreshQuestions = true)
+            assertEquals(listOf("page1", "page2"), board.pending.map { it.id })
+            assertEquals(listOf(session), board.active)
+            val ask = board.pending.first()
+            suspend fun rejected() {
+                val result = runCatching { hub.reply(session, ask, Answers(note = "QA")) { true } }
+                assertTrue(result.exceptionOrNull() is Changed)
+            }
+            snapshot = idle.replace("true", "false")
+            assertTrue(runCatching { hub.board(null, refreshQuestions = true) }.exceptionOrNull() is Incomplete)
+            snapshot = idle
+            assertEquals(board.pending, hub.board(null).pending)
+            snapshot = """{"complete":true,"sessions":{},"pending":{}}"""
+            rejected()
+            assertTrue(hub.board(null).pending.isEmpty())
+            snapshot = idle
+            assertEquals(board.pending, hub.board(null, refreshQuestions = true).pending)
+            row.add("metadata", json("""{"openchamber":{"work":{"state":"done"}}}"""))
+            rejected()
+            val done = hub.board(null, pin = session.id, refreshQuestions = true)
+            assertTrue(done.pending.isEmpty())
+            assertEquals(session.id, done.pinned?.id)
+            row.remove("metadata")
+            row.add("time", json("""{"archived":120,"idle":110}"""))
+            row.addProperty("outcome", "succeeded")
+            rejected()
+            val archived = hub.board(null, pin = session.id, refreshQuestions = true)
+            assertTrue(archived.pending.isEmpty())
+            assertTrue(archived.active.isEmpty())
+            assertNull(archived.pinned)
+            assertTrue(hub.completed(100, 130).isEmpty())
+            repeat(server.requestCount) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    @Test fun aMissingRenderDoesNotUnlockASecondSubmission() = runBlocking {
+        val tool = render("root = Stack([Input(\"name\")])", later = true)
+        var readable = true
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/sessions/status" -> idle
+                    "/api/session?limit=200" -> """{"data":[]}"""
+                    "/api/session/ses_1" -> detail
+                    "/api/openchamber/nodes" -> nodes
+                    "/api/openchamber/render/later" -> """{"pages":[{"sessionID":"ses_1","callID":"page1","status":"open"}]}"""
+                    "/api/session/ses_1/message?order=desc&limit=50" -> if (readable) """{"data":[$tool]}""" else """{"data":[]}"""
+                    "/api/openchamber/render/answer" -> "{}"
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val hub = Hub(server.url("/"), "test")
+            val ask = hub.board(null, refreshQuestions = true).pending.single()
+            val answer = Answers(note = "QA")
+            hub.reply(session, ask, answer) { true }
+            readable = false
+            assertTrue(hub.board(null, refreshQuestions = true).pending.isEmpty())
+            readable = true
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertEquals(1, List(server.requestCount) { server.next() }.count { it.method == "POST" })
+        }
+    }
+
+    @Test fun archivedSessionsCannotReceiveBlockingRepliesPromptsOrInterrupts() = runBlocking {
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val archived = detail.replace("\"title\"", """"time":{"archived":150},"title"""")
+            val ask = parse(status).pending.first()
+            val target = Finished(session, ResultNotice(session.id, "Done", false, "msg_1"))
+            server.serve(archived, archived, archived)
+            assertTrue(runCatching { hub.reply(session, ask, ask.pick("once")) { true } }.exceptionOrNull() is Changed)
+            assertTrue(runCatching { hub.interrupt(session, 5000) { true } }.exceptionOrNull() is TurnChanged)
+            assertTrue(runCatching { hub.prompt(target, "Seguí") { true } }.exceptionOrNull() is TurnChanged)
+            assertEquals(3, server.requestCount)
+            repeat(3) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    @Test fun unnamedSessionsUseTheProjectAndManagedChatsHideTemporaryFolderNames() {
+        val directory = "/home/qa/.config/openchamber/chats/2026-12-01/session-1234abcd-1111-2222-3333-555555555555"
+        val chat = Session("ses_1", "Verificar los cambios", directory, "QA")
+        assertEquals("Chats · QA", chat.origin)
+        assertEquals("Chats", Board(listOf(chat)).lineEnd)
+        assertEquals("Chats", projectName(directory.replace('/', '\\')))
+        assertEquals("session-1234abcd", projectName("/src/session-1234abcd"))
+        assertEquals("app", json("""{"id":"ses_1","title":"ses_1","directory":"/src/app"}""").sessionTitle())
+        assertEquals("OpenChamber", json("""{"id":"ses_1"}""").sessionTitle())
+    }
+
+    @Test fun activeSessionKeepsNameProjectAndMachineDuringDetailFailure() = runBlocking {
+        val listing = """{"data":[${json(detail)["data"]}]}"""
+        val snapshot = busy.replace("\"pending\":{}", """"pending":{"ses_1":{"forms":[$form]}}""")
+        var record: String? = null
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = when (request.path) {
+                    "/api/sessions/status" -> MockResponse().setBody(snapshot)
+                    "/api/session?limit=200" -> MockResponse().setBody(listing)
+                    "/api/session/ses_1" -> record?.let { MockResponse().setBody(it) } ?: MockResponse().setResponseCode(503)
+                    "/api/session/ses_1/form/f1/reply" -> MockResponse().setBody("true")
+                    "/api/openchamber/nodes" -> MockResponse().setBody(nodes)
+                    else -> MockResponse().setResponseCode(503)
+                }
+            }
+            val active = Hub(server.url("/"), "test").board(null, refreshQuestions = true).active.single()
+            assertEquals(session, active)
+            assertEquals("app ui · QA", active.origin)
+            val hub = Hub(server.url("/"), "test")
+            val unnamed = detail.replace("Build", session.id)
+            record = unnamed
+            val board = hub.board(null, refreshQuestions = true)
+            val target = board.active.single()
+            assertEquals(session, target)
+            val ask = board.pending.single()
+            record = unnamed.replace("app ui", "elsewhere")
+            assertTrue(runCatching { hub.reply(target, ask, ask.pick("dev")) { true } }.exceptionOrNull() is Changed)
+            record = unnamed
+            hub.reply(target, ask, ask.pick("dev")) { true }
+            assertEquals(1, List(server.requestCount) { server.next() }.count { it.method == "POST" })
+        }
+    }
+
     @Test fun recoversChatCardWithoutNoticeAndDropsItWhenTheNextTurnStarts() = runBlocking {
         val row = json(detail).obj("data")!!.apply {
             add("time", json("""{"idle":110}"""))

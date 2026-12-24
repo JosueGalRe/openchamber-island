@@ -129,7 +129,7 @@ internal fun formFields(data: JsonObject): List<Question>? = runCatching {
 }.getOrNull()
 
 // Child sessions can inherit their parent's digest, but cannot answer for it.
-internal fun JsonObject.acceptsChatAnswer() = text("parentID") == null && obj("time")?.number("archived") == null &&
+internal fun JsonObject.acceptsChatAnswer() = text("parentID") == null && !archived() && !workDone() &&
     obj("metadata")?.obj("openchamber")?.text("kind") !in listOf("operator-child", "workflow-agent")
 
 internal fun leadAsk(session: JsonObject): Ask? = runCatching {

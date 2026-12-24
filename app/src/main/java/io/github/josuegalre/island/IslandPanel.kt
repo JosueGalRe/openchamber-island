@@ -99,7 +99,8 @@ private fun Subject(session: Session, model: String?) {
         Image(painterResource(R.drawable.cube), null, Modifier.size(32.dp))
         Column {
             Text(session.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Text(session.project.ifBlank { session.id }, color = Muted, fontSize = 13.sp)
+            if (session.project.isNotBlank() && session.project != session.title)
+                Text(session.project, color = Muted, fontSize = 13.sp)
             if (model != null) Text(model, color = Muted, fontSize = 13.sp)
         }
     }
@@ -276,8 +277,7 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                     Text(entry.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                     if (!stacked && start != null) Elapsed(start, board.clockOffset)
                                 }
-                                Text(listOf(entry.project, entry.machine).filter { it.isNotBlank() }.joinToString(" · "),
-                                    color = Muted, fontSize = 13.sp)
+                                if (entry.origin.isNotBlank()) Text(entry.origin, color = Muted, fontSize = 13.sp)
                                 models[entry.id]?.let { Text(it, color = Muted, fontSize = 13.sp) }
                                 if (request != null) Text(request.title, color = Orange, fontSize = 13.sp)
                                 else if (idle) {

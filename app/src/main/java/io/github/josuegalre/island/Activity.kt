@@ -14,10 +14,17 @@ internal fun JsonObject.number(key: String) = get(key)?.takeIf {
 }?.asString?.toLongOrNull()
 internal val identifier = Regex("[a-zA-Z0-9_-]{1,160}")
 private val unsafe = Regex("[\\p{Cc}\\p{Cf}]")
+private val chatDirectory = Regex("""(?:^|/)openchamber/chats/(?:\d{4}-\d{2}-\d{2}/)?session-[\da-fA-F-]+$""")
+
+internal fun projectName(directory: String): String {
+    val path = directory.replace('\\', '/').trimEnd('/')
+    return if (chatDirectory.containsMatchIn(path)) "Chats" else path.substringAfterLast('/')
+}
 
 data class Session(val id: String, val title: String, val directory: String, val machine: String,
-                   val parent: String? = null) {
-    val project get() = directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+                   val parent: String? = null, val workDone: Boolean = false) {
+    val project get() = projectName(directory)
+    val origin get() = listOf(project, machine).filter { it.isNotBlank() && it != title }.joinToString(" · ")
     val standalone get() = id.startsWith("workflow-run:")
 }
 
@@ -87,6 +94,7 @@ data class Turn(val startedAt: Long?, val retrying: Boolean = false)
 data class Status(val running: Map<String, Turn>, val pending: List<Ask>, val serverTime: Long?,
                   val context: Map<String, Long> = emptyMap(), val idle: Set<String> = emptySet()) {
     val ids get() = pending.map { it.session }.toSet() + running.keys
+    fun tracks(id: String) = id in running || id in idle || pending.any { it.session == id }
 }
 
 class Incomplete : Exception()

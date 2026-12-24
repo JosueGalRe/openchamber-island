@@ -356,9 +356,9 @@ class Hub(val url: HttpUrl, val token: String) {
         return restoreLineBreaks(notice.message, text)
     }
 
-    private suspend fun session(id: String, withModel: Boolean = false, record: JsonObject? = null): Session {
-        val data = record ?: sessionData(id)
-        require(data.text("id") == id)
+    private suspend fun session(id: String, withModel: Boolean = false, record: JsonObject? = null): Session? {
+        val data = record ?: sessionData(id) ?: return null
+        if (data.text("id") != id || data.archived()) return null
         if (withModel) data.sessionModel()?.let { models[id] = it }
         val dir = data.directory()
         val node = if (dir.startsWith("/nodes/")) dir.removePrefix("/nodes/").substringBefore('/') else null
@@ -367,19 +367,20 @@ class Hub(val url: HttpUrl, val token: String) {
                 ?.removeSuffix(".local")?.takeIf { it.isNotBlank() } ?: url.host
         }
         if (node != null && node !in nodes) {
-            try {
-                for (machine in json("api/openchamber/nodes").objects("nodes")) {
-                    machine.text("id")?.let { nodes[it] = machine.text("name") ?: it }
-                }
-            } catch (_: IOException) {
-                nodes[node] = node
+            for (machine in displayData("api/openchamber/nodes")?.objects("nodes").orEmpty()) {
+                val key = machine.text("id") ?: continue
+                machine.text("name")?.takeUnless { it == key }?.let { nodes[key] = it }
             }
         }
-        return Session(id, data.text("title") ?: id, dir,
-            if (node == null) localName ?: url.host else nodes[node] ?: node, data.parentId())
+        return Session(id, data.sessionTitle(recentOverview), dir,
+            if (node == null) localName ?: url.host else nodes[node] ?: url.host, data.parentId(), data.workDone())
     }
 
-    private suspend fun sessionData(id: String) = json("api/session/$id").getAsJsonObject("data")
+    private suspend fun sessionData(id: String) = try {
+        json("api/session/$id").obj("data")
+    } catch (e: HttpFailure) {
+        if (e.code == 404 || e.code == 410) null else throw e
+    }
 
     private suspend fun later(): List<Ask>? {
         val data = displayData("api/openchamber/render/later") ?: return null
@@ -426,6 +427,7 @@ class Hub(val url: HttpUrl, val token: String) {
         val deferred = async { later() }
         val listing = recentSessions()
         val rows = runCatching { listing?.objects("data") }.getOrNull()
+        val records = rows.orEmpty().associateBy { it.text("id") }
         recentOverview = listing?.let(::listedSessions)
         val directories = (listOfNotNull(workflowDirectory) +
             extraQuestions.filter { it.kind == "workflow" }.map { it.source.directory() } +
@@ -441,7 +443,7 @@ class Hub(val url: HttpUrl, val token: String) {
         val ready = notice?.takeIf { !it.failed && it.session in idle }
         val cards = (latest.keys + activeCards.keys + listOfNotNull(ready?.session)).map { id ->
             async {
-                val row = latest[id] ?: rows?.find { it.text("id") == id }
+                val row = records[id]
                     ?: displayData("api/session/$id")?.obj("data")?.takeIf { it.text("id") == id } ?: return@async null
                 if (!row.acceptsChatAnswer() || row.directory().isBlank()) return@async null
                 val at = row.obj("time")?.number("idle")
@@ -462,55 +464,79 @@ class Hub(val url: HttpUrl, val token: String) {
         extraQuestions = (rows?.mapNotNull(::leadAsk) ?: previous.filter { it.kind == "lead" }) +
             (open ?: previous.filter { it.kind == "later" }) +
             (runs ?: previous.filter { it.kind == "workflow" }) + inline
+        records
     }
 
     suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList(), pin: String? = null,
                       refreshQuestions: Boolean = false, workflowDirectory: String? = null): Board {
         val state = status()
-        if (refreshQuestions) discover(workflowDirectory, state, notice)
-        extraQuestions = extraQuestions.filter { it.kind != "inline" || it.session in state.idle && it.session !in state.ids }
-        val requests = state.pending + extraQuestions
-        val pendingIds = requests.map { it.session }.toSet()
+        val records = if (refreshQuestions) discover(workflowDirectory, state, notice) else emptyMap()
+        val active = state.ids
+        extraQuestions = extraQuestions.filter {
+            when (it.kind) {
+                "inline" -> it.session in state.idle && it.session !in active
+                "later", "lead" -> state.tracks(it.session)
+                else -> true
+            }
+        }
+        val requests = (state.pending + extraQuestions).distinct()
         val offset = state.serverTime?.minus(System.currentTimeMillis()) ?: 0L
-        val result = notice?.takeUnless { it.session in state.ids || it.session in pendingIds }
-        val ids = pendingIds + state.running.keys + listOfNotNull(result?.session)
         val pinned = pin?.takeIf(identifier::matches)
-        known.keys.retainAll(ids + history.map { it.session } + listOfNotNull(pinned))
-        prompted.keys.retainAll(known.keys)
+        val allIds = requests.map { it.session }.toSet() + state.running.keys +
+            listOfNotNull(notice?.session, pinned) + history.map { it.session }
+        prompted.keys.retainAll(allIds)
         for ((id, turn) in state.running) {
             if (turn.startedAt != null && turns[id]?.startedAt != turn.startedAt) known.remove(id)
         }
         turns = state.running
         models.keys.retainAll(known.keys)
         stopping.keys.retainAll(state.running.keys)
-        suspend fun lookup(id: String): Session {
+        suspend fun lookup(id: String): Session? {
             if (id.startsWith("workflow-run:")) {
                 val info = requests.first { it.session == id }.source
                 return Session(id, requireNotNull(info.text("name")), info.directory(), localName ?: url.host)
             }
-            return known[id] ?: try {
-                session(id, withModel = true).also { known[id] = it }
+            val cached = known[id]
+            if (!refreshQuestions && cached != null) return cached
+            val row = records[id]
+            if (row?.archived() == true) return null
+            val data = try {
+                if (cached != null && row != null) row else sessionData(id) ?: return null
             } catch (_: IOException) {
-                Session(id, id, "", "Sin identificar")
+                row ?: return cached ?: if (id in active) Session(id, "OpenChamber", "", url.host) else null
             }
+            return session(id, withModel = true, record = data)
         }
-        val sessions = ids.map { lookup(it) }
+        val resolved = allIds.mapNotNull { lookup(it) }.associateBy { it.id }
+        known.clear()
+        known.putAll(resolved.filterValues { !it.standalone && it.directory.isNotBlank() })
+        models.keys.retainAll(resolved.keys)
+        val available = requests.filter {
+            val target = resolved[it.session] ?: return@filter false
+            !target.workDone || it.kind !in listOf("later", "lead", "inline")
+        }
         if (refreshQuestions) pages.clear() else pages.keys.retainAll(requests.toSet())
         val pending = coroutineScope {
-            val unresolved = requests.filter { (it.kind == "page" || it.kind == "later") && it !in pages }
-            val details = unresolved.distinct().associateWith { ask ->
+            val unresolved = available.filter { (it.kind == "page" || it.kind == "later") && it !in pages }
+            val details = unresolved.associateWith { ask ->
                 async {
-                    val target = sessions.first { it.id == ask.session }
+                    val target = resolved.getValue(ask.session)
                     reads.withPermit { loadPage(target, ask) } ?: ask
                 }
             }
             for ((ask, detail) in details) pages[ask] = detail.await()
-            requests.map { pages[it] ?: it }
+            // An open entry can outlive its session. Only the original render call confirms it.
+            available.map { pages[it] ?: it }.filterNot { it.kind == "later" && it.fields.isEmpty() }
         }
-        replied.retainAll(pending.map { it.key }.toSet())
-        val recent = history.map { Finished(lookup(it.session), it) }
-        val fixed = pinned?.let { lookup(it) }
-        return Board(sessions, pending, result, turns = state.running, clockOffset = offset,
+        // A temporary failure reading a page must not unlock a second submission.
+        replied.retainAll((requests + pending).map { it.key }.toSet())
+        val working = pending.map { it.session }.toSet() + state.running.keys
+        val result = notice?.takeIf { it.session in resolved && it.session !in working }
+        val visible = working + listOfNotNull(result?.session)
+        val sessions = visible.mapNotNull { resolved[it] }
+        val recent = history.mapNotNull { notice -> resolved[notice.session]?.let { Finished(it, notice) } }
+        val fixed = pinned?.let { resolved[it] }
+        return Board(sessions, pending, result, turns = state.running.filterKeys { it in resolved }, clockOffset = offset,
             recent = recent, pinned = fixed, models = models.mapValues { (id, model) -> model.copy(tokens = state.context[id]) })
     }
 
@@ -557,11 +583,12 @@ class Hub(val url: HttpUrl, val token: String) {
             null
         } else {
             if (!identifier.matches(id)) throw Changed()
-            val data = sessionData(id)
+            val data = sessionData(id) ?: throw Changed()
             if (session(id, record = data) != session) throw Changed()
             data
         }
         val state = status()
+        if (ask.kind in listOf("later", "lead") && (!state.tracks(id) || record?.workDone() == true)) throw Changed()
         val pending = state.pending.singleOrNull { it.session == id && it.id == ask.id &&
             it.kind == (if (ask.kind == "workflow") "page" else ask.kind) }
         val current = when (ask.kind) {
