@@ -7,8 +7,10 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -33,11 +35,11 @@ class HubTest {
         val state = parse(status)
         assertEquals(setOf("ses_1", "ses_2"), state.ids)
         val (ask, question, page) = state.pending
-        assertEquals("""{"decision":"once"}""", ask.answer("once").toString())
-        assertEquals("""{"decision":"reject"}""", ask.answer("reject").toString())
-        assertThrows(IllegalArgumentException::class.java) { ask.answer("always") }
+        assertEquals("""{"decision":"once"}""", ask.answer(ask.pick("once")).toString())
+        assertEquals("""{"decision":"reject"}""", ask.answer(ask.pick("reject")).toString())
+        assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers(decision = "always")) }
         assertEquals("Local", question.choices.first().label)
-        assertEquals("""{"answer":{"env":"dev"}}""", question.answer("dev").toString())
+        assertEquals("""{"answer":{"env":"dev"}}""", question.answer(question.pick("dev")).toString())
         assertTrue(page.choices.isEmpty())
         assertThrows(Incomplete::class.java) { parse(status.replace("true", "false")) }
         assertThrows(Incomplete::class.java) { parse("{}") }
@@ -60,8 +62,11 @@ class HubTest {
         assertTrue(question.allowCustom)
         assertEquals("En tu máquina", question.choices.first().description)
         assertNull(question.choices.last().description)
-        assertEquals(original.answer("dev"), question.answer("dev"))
-        assertThrows(IllegalArgumentException::class.java) { question.answer("other") }
+        assertEquals(original.answer(original.pick("dev")), question.answer(question.pick("dev")))
+        assertThrows(IllegalArgumentException::class.java) { question.pick("other") }
+        val custom = Answers(mapOf("env" to ResponseField(text = "  Otro entorno  ")))
+        assertThrows(IllegalArgumentException::class.java) { original.answer(custom) }
+        assertEquals("""{"answer":{"env":"Otro entorno"}}""", question.answer(custom).toString())
     }
 
     @Test fun ambiguousOrHeldRequestsHaveNoQuickAnswer() {
@@ -84,6 +89,7 @@ class HubTest {
         assertNull(event("openchamber:session-activity", """{"phase":"idle"}"""))
         assertNotNull(event("openchamber:session-activity", """{"phase":"busy"}"""))
         assertNotNull(event("openchamber:session-status", "{}"))
+        assertEquals(Update(questionsChanged = true), event("openchamber:session-status", """{"status":"idle"}"""))
         assertEquals(Update(), event("openchamber:notification", """{"kind":"permission","sessionId":"ses_1"}"""))
         assertEquals(ResultNotice("ses_1", "Falló", true),
             event("openchamber:notification", """{"kind":"error","sessionId":"ses_1","body":"Falló"}""")?.notice)
@@ -155,16 +161,17 @@ class HubTest {
         MockWebServer().use { server ->
             val routes = HubRoutes(Hub(server.url("/lan"), "test"), server.url("/tail"), "qa")
             val health = """{"serverId":"qa"}"""
-            server.serve(health, "{}", health, detail, nodes, status)
+            server.serve(health, "{}", health)
             val previous = routes.select()
             val current = routes.select()
             assertEquals("/tail", current.url.encodedPath)
             try {
-                previous.reply(session, parse(status).pending.first(), "once") { previous === current }
+                val ask = parse(status).pending.first()
+                previous.reply(session, ask, ask.pick("once")) { previous === current }
                 fail("Expected a stale connection")
             } catch (_: Changed) {}
-            assertEquals(6, server.requestCount)
-            repeat(6) { assertEquals("GET", server.next().method) }
+            assertEquals(3, server.requestCount)
+            repeat(3) { assertEquals("GET", server.next().method) }
         }
     }
 
@@ -224,6 +231,315 @@ class HubTest {
 
     private val target = Finished(session, ResultNotice(session.id, "Listo", false, "msg_1"))
     private val tail = """{"data":[{"type":"idle"},{"type":"assistant","id":"msg_1"}]}"""
+
+    private fun json(value: String) = JsonParser.parseString(value).asJsonObject
+    private val idle = busy.replace("\"busy\"", "\"idle\"")
+    private val fields = """{"id":"f1","sessionID":"ses_1","fields":[
+        {"key":"tests","type":"multiselect","custom":true,"required":true,"minItems":2,"maxItems":2,
+         "options":[{"label":"A","value":"a"},{"label":"B","value":"b"}],"default":["a"]},
+        {"key":"count","type":"integer","minimum":1,"maximum":5,"required":true,"default":3},
+        {"key":"scale","type":"number","minimum":0,"maximum":1},
+        {"key":"report","type":"boolean","default":false},{"key":"note","type":"string"}]}"""
+
+    @Test fun sendsTypedAnswersWithDefaultsAndOnlyValidValues() {
+        val ask = parse(status.replace(form, fields)).pending[1]
+        assertTrue(ask.choices.isEmpty())
+        val defaults = ask.fields.associate { it.key to it.initial }
+        val values = defaults + mapOf("tests" to defaults.getValue("tests").copy(text = " UI "),
+            "scale" to ResponseField(text = "0.75"))
+        assertEquals(json("""{"answer":{"tests":["a","UI"],"count":3,"scale":0.75,"report":false}}"""),
+            ask.answer(Answers(values)))
+        for ((key, bad) in listOf(
+            "tests" to ResponseField(), "tests" to ResponseField(listOf("a"), "a"),
+            "tests" to ResponseField(listOf("a", "b"), "UI"), "tests" to ResponseField(listOf("a", "c")),
+            "count" to ResponseField(text = "0"), "count" to ResponseField(text = "3.5"),
+            "scale" to ResponseField(text = "NaN"), "scale" to ResponseField(text = "1e-500"),
+            "report" to ResponseField(text = "false"), "unknown" to ResponseField(text = "hello")
+        )) assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers(values + (key to bad))) }
+    }
+
+    @Test fun neverPartiallyAnswerHiddenConditionalSecretOrAmbiguousFields() {
+        for (change in listOf(""""hidden":true""", """"secret":true""", """"when":[{}]""",
+            """"format":"password"""", """"minLength":2""")) {
+            assertNull(formFields(json(fields.replace("\"key\":\"note\"", "\"key\":\"note\",$change"))))
+        }
+        assertNull(formFields(json(fields.replace("note", "count"))))
+        assertNull(formFields(json(fields.replace("\"value\":\"b\"", "\"value\":\"a\""))))
+        assertNull(formFields(json(fields.replace("boolean", "password"))))
+    }
+
+    @Test fun rechecksWholeFormBeforeSendingEvenWhenTheIdIsUnchanged() = runBlocking {
+        val snapshot = status.replace(form, fields)
+        val ask = parse(snapshot).pending[1]
+        val answer = Answers(ask.fields.associate { it.key to it.initial } +
+            ("tests" to ResponseField(listOf("a", "b"))))
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(detail, nodes, snapshot.replace("\"maximum\":5", "\"maximum\":4"),
+                detail, snapshot.replace("\"complete\":true", "\"complete\":false"))
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Incomplete)
+            assertEquals(5, server.requestCount)
+            repeat(5) { assertEquals("GET", server.next().method) }
+        }
+    }
+
+    private val page = parse(status).pending.last()
+    private fun render(ui: String, later: Boolean = false) = json("""{"type":"assistant","content":[
+        {"type":"tool","id":"page1","name":"openchamber_render","state":{"input":{"parameters":{
+        "${if (later) "answerLater" else "awaitAnswer"}":true,"ui":${com.google.gson.JsonPrimitive(ui)}}}}}]}""")
+
+    @Test fun openUIKeepsNotesAndButtonValuesAndRejectsAmbiguousControls() {
+        val code = """root = Stack([a,b,c])
+            a = Choice("target", [{label:"Local",description:"En casa"},"CI"], "¿Dónde?",false,"CI")
+            b = Input("extra","Comentario","",true,"texto")
+            c = Button("Listo","primary","ok")"""
+        val message = render(code)
+        val ask = requireNotNull(page.rendered(listOf(message)))
+        assertEquals("En casa", ask.fields.first().options.first().description)
+        val inputs = ask.fields.associate { it.key to it.initial }.toMutableMap()
+        inputs["target"] = inputs.getValue("target").copy(note = " Después ")
+        inputs[""] = ResponseField(listOf("Listo"))
+        assertEquals(json("""{"values":{"target":"CI","extra":"texto"},"notes":{"target":"Después"},
+            "button":"Listo","value":"ok","note":"OK"}"""), ask.answer(Answers(inputs, "OK"))["data"])
+        assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers(note = "x".repeat(16000))) }
+        assertNull(page.rendered(listOf(message, message)))
+        assertNull(page.rendered(listOf(render(code, later = true))))
+        assertNull(page.rendered(listOf(json(message.toString().replace("openchamber_render", "openchamber_secret")))))
+        for (bad in listOf("a = Stack([a])", """a = Input("extra")""", """a = Slider("n","N",0,2)""",
+            """a = Choice("x",["a","a"])""", "a = Stack([missing])")) {
+            val fallback = requireNotNull(page.rendered(listOf(render("root = Stack([a,b])\n$bad\nb = Input(\"extra\")"))))
+            assertEquals("note", fallback.fields.single().type)
+            assertThrows(IllegalArgumentException::class.java) { fallback.answer(Answers(inputs, "OK")) }
+        }
+    }
+
+    @Test fun onlyVerifiedRenderPagesAcceptStandaloneNotesAndNeverSubmitHiddenValues() = runBlocking {
+        val html = render("<h1>Destino</h1>").toString().replace("\"ui\":", "\"html\":")
+        val ask = requireNotNull(page.rendered(listOf(json(html))))
+        assertEquals("note", ask.fields.single().type)
+        assertNull(page.rendered(listOf(json(html.replace("openchamber_render", "openchamber_secret")))))
+        assertNull(page.rendered(listOf(json(html.replace("\"html\":", "\"share\":{},\"html\":")))))
+        assertNull(page.rendered(listOf(json(html.replace("\"html\":", "\"ui\":\"other\",\"html\":")))))
+        assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers()) }
+        assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers(mapOf("note" to ResponseField(text = "OK")))) }
+        val answer = Answers(note = " QA ")
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val history = """{"data":[$html]}"""
+            server.serve(detail, nodes, status, history.replace("Destino", "Otro"))
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            repeat(4) { assertEquals("GET", server.next().method) }
+            server.serve(detail, status, history, "{}")
+            hub.reply(session, ask, answer) { true }
+            repeat(3) { server.next() }
+            val post = server.next()
+            assertEquals("/api/openchamber/render/answer", post.path)
+            assertEquals(json("""{"sessionId":"ses_1","callId":"page1","data":{"values":{},"note":"QA"},"summary":"QA"}"""),
+                json(post.body.readUtf8()))
+        }
+    }
+
+    @Test fun deferredPageNeedsExactNestedCallAndOpenStatus() = runBlocking {
+        val row = json("""{"callID":"child","sessionID":"ses_1","status":"open"}""")
+        val tool = json("""{"type":"assistant","content":[{"type":"tool","name":"execute","id":"parent",
+            "state":{"metadata":{"toolCalls":[{"tool":"openchamber_render","metadata":{"openchamberCallID":"child"},
+            "input":{"parameters":{"answerLater":true,"ui":"root = Stack([Input(\"name\")])"}}}]}}}]}""")
+        val ask = requireNotNull(Ask("ses_1","child","later","OpenChamber",source = row).rendered(listOf(tool)))
+        assertNull(ask.copy(id = "parent").rendered(listOf(tool)))
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val later = """{"pages":[$row]}"""
+            server.serve(detail, nodes, idle, later.replace("open", "answered"))
+            val answer = Answers(note = "Revisar")
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            repeat(4) { assertEquals("GET", server.next().method) }
+            server.serve(detail, idle, later, """{"data":[],"cursor":{"next":"older"}}""", """{"data":[$tool]}""", "{}")
+            hub.reply(session, ask, answer) { true }
+            repeat(4) { server.next() }
+            assertEquals("/api/session/ses_1/message?cursor=older&limit=50", server.next().path)
+            val post = server.next()
+            assertEquals("/api/openchamber/render/answer", post.path)
+            assertEquals("child", json(post.body.readUtf8()).text("callId"))
+        }
+    }
+
+    @Test fun workflowRequiresSameSessionRunAttemptQuestionAndDirectory() = runBlocking {
+        val run = """{"id":"run","parentSessionId":"ses_1","state":"waiting","directory":"${session.directory}",
+            "attempt":1,"questions":[{"key":"ask-1","question":"¿Sigo?","choices":["Sí","No"]}]}"""
+        val snapshot = status.replace("page1", "workflow:run:ask-1")
+        val request = parse(snapshot).pending.last()
+        val ask = requireNotNull(request.workflow(json(run), session.directory))
+        assertNull(request.workflow(json(run.replace("ses_1", "ses_2")), session.directory))
+        assertNull(request.workflow(json(run), "/another"))
+        assertThrows(IllegalArgumentException::class.java) { ask.answer(Answers(note = "a".repeat(5001))) }
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val response = """{"runs":[$run]}"""
+            server.serve(detail, nodes, snapshot, response.replace("\"attempt\":1", "\"attempt\":2"))
+            val value = Answers(mapOf("ask-1" to ResponseField(listOf("Sí"))), "Ahora")
+            assertTrue(runCatching { hub.reply(session, ask, value) { true } }.exceptionOrNull() is Changed)
+            repeat(4) { assertEquals("GET", server.next().method) }
+            server.serve(detail, snapshot, response, "{}")
+            hub.reply(session, ask, value) { true }
+            repeat(2) { server.next() }
+            assertEquals("/api/openchamber/workflows?sessionId=ses_1", server.next().path)
+            val post = server.next()
+            assertEquals("/api/openchamber/workflows/run/answer", post.path)
+            assertEquals(json("""{"key":"ask-1","choice":"Sí","note":"Ahora"}"""), json(post.body.readUtf8()))
+        }
+    }
+
+    @Test fun panelWorkflowWithoutParentAcceptsANoteOnlyOnce() = runBlocking {
+        val run = json("""{"id":"run","origin":"panel","name":"Build","parentSessionId":null,"directory":"/app",
+            "state":"running","questions":[{"key":"q","question":"¿Dónde?","choices":null},{"key":"old","answer":{"note":"no"}}]}""")
+        val ask = run.standaloneQuestions().single()
+        assertEquals("workflow:panel:run:q", ask.id)
+        val owner = Session(ask.session, "Build", "/app", "QA")
+        val event = parseEvent("""{"type":"openchamber:notification","properties":{
+            "kind":"question","workflowRunId":"run","directory":"/app"}}""")
+        assertEquals("/app", event?.workflowDirectory)
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(idle, """{"runs":[$run]}""", "{}")
+            val answer = Answers(note = "Local")
+            hub.reply(owner, ask, answer) { true }
+            assertTrue(runCatching { hub.reply(owner, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertEquals(3, server.requestCount)
+            server.next()
+            assertEquals("/api/openchamber/workflows?directory=%2Fapp", server.next().path)
+            assertEquals(json("""{"key":"q","note":"Local"}"""), json(server.next().body.readUtf8()))
+        }
+    }
+
+    @Test fun chatCardsKeepUtf16KeysPartialPicksAndRequireTheSameLastMessage() = runBlocking {
+        val code = "root = Stack([a,b])\na = Card(\"📱\",[Button(\"Sí\",\"primary\",\"📱\")])\nb = Card(\"Web\",[Button(\"No\")])\n"
+        val content = com.google.gson.JsonPrimitive("```openui-lang\n$code```")
+        val messages = """{"data":[{"type":"idle"},{"type":"assistant","id":"msg_1","content":[{"type":"text","text":$content}]}]}"""
+        val ask = requireNotNull(inlineAsk(session.id, json(messages).objects("data")))
+        assertEquals("msg_1:jy2796", ask.id)
+        val answer = Answers(mapOf("📱" to ResponseField(listOf("Sí"), "Android")))
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(detail, nodes, idle, messages.replace("msg_1", "msg_2"))
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            repeat(4) { assertEquals("GET", server.next().method) }
+            server.serve(detail, idle, messages, "{}")
+            hub.reply(session, ask, answer) { true }
+            repeat(3) { server.next() }
+            val post = server.next()
+            assertEquals("/api/session/ses_1/synthetic", post.path)
+            val body = json(post.body.readUtf8())
+            assertTrue(body.flag("resume"))
+            assertEquals(json("""{"messageId":"msg_1","block":"jy2796","answer":{"values":{},
+                "picks":[{"value":"📱","button":"Sí","note":"Android"}],"skipped":["Web"]}}"""),
+                body.obj("metadata")?.obj("openchamberUiBlockAnswer"))
+        }
+    }
+
+    @Test fun recoversChatCardWithoutNoticeAndDropsItWhenTheNextTurnStarts() = runBlocking {
+        val row = json(detail).obj("data")!!.apply {
+            add("time", json("""{"idle":110}"""))
+            addProperty("outcome", "succeeded")
+        }
+        val content = com.google.gson.JsonPrimitive("```openui-lang\nroot = Stack([Input(\"env\")])\n```")
+        val card = tail.replace("\"msg_1\"", """"msg_1","content":[{"type":"text","text":$content}]""")
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                val snapshots = listOf(idle, busy).iterator()
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/sessions/status" -> snapshots.next()
+                    "/api/session?limit=200" -> """{"data":[$row]}"""
+                    "/api/openchamber/render/later" -> """{"pages":[]}"""
+                    "/api/session/ses_1/message?order=desc&limit=2" -> card
+                    "/api/session/ses_1" -> detail
+                    "/api/openchamber/nodes" -> nodes
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val hub = Hub(server.url("/"), "test")
+            val board = hub.board(null, refreshQuestions = true)
+            assertEquals("inline", board.pending.single().kind)
+            assertEquals(session, board.active.single())
+            assertEquals(session.id, hub.completed(100, 120).single().id)
+            val running = hub.board(null)
+            assertTrue(running.pending.isEmpty())
+            assertEquals(session, running.active.single())
+            assertEquals(8, server.requestCount)
+            val calls = List(8) { server.next() }
+            assertTrue(calls.all { it.method == "GET" })
+            assertEquals("/api/session/ses_1", calls.last().path)
+        }
+    }
+
+    @Test fun activeLeadOnlyRemovesConfirmedRevisionsWhenSavingAPartialSetFails() = runBlocking {
+        val row = json(detail).obj("data")!!
+        row.add("metadata", json("""{"openchamber":{"lead":{"digest":{"questions":[
+            {"id":"a","question":"A","at":1},{"id":"b","question":"B","at":2}]}}}}"""))
+        val listing = """{"data":[$row],"pages":[]}"""
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            val record = """{"data":$row}"""
+            server.serve(busy, listing, listing, record, nodes, record, busy,
+                """{"sessionId":"ses_1","answered":["other@1","a@1"]}""", "{}")
+            val ask = hub.board(null, refreshQuestions = true).pending.single()
+            val answer = Answers(ask.fields.associate { it.key to ResponseField(text = "OK") })
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertEquals(9, server.requestCount)
+            repeat(7) { assertEquals("GET", server.next().method) }
+            val calls = List(2) { server.next() }
+            assertTrue(calls.all { it.path == "/api/openchamber/control" })
+            assertEquals(json("""{"sessionId":"ses_1","remove":["a@1"]}"""), json(calls.last().body.readUtf8()).obj("input"))
+        }
+    }
+
+    @Test fun lostConnectionAfterMarkingLeadPreventsDeliveryOnTheOldRoute() = runBlocking {
+        val row = json(detail).obj("data")!!
+        row.add("metadata", json("""{"openchamber":{"lead":{"digest":{"questions":[
+            {"id":"a","question":"Destino","at":1}]}}}}"""))
+        val ask = requireNotNull(leadAsk(row))
+        val answer = Answers(mapOf("a" to ResponseField(text = "QA")))
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve("""{"data":$row}""", nodes, busy, """{"sessionId":"ses_1","answered":["a@1"]}""")
+            val result = runCatching { hub.reply(session, ask, answer) { server.requestCount < 4 } }
+            assertTrue(result.exceptionOrNull() is Changed)
+            assertEquals(4, server.requestCount)
+            repeat(3) { assertEquals("GET", server.next().method) }
+            assertEquals("/api/openchamber/control", server.next().path)
+        }
+    }
+
+    @Test fun leadRevalidatesRevisionsSkipsInheritedDigestsAndRollsBackFailedDelivery() = runBlocking {
+        val lead = json(detail).obj("data")!!
+        lead.add("metadata", json("""{"openchamber":{"lead":{"answered":["done@2"],"digest":{"questions":[
+            {"id":"done","question":"Resuelta","at":2},{"id":"env","question":"Destino","at":7,"options":[{"label":"QA"}]}]}}}}"""))
+        val ask = requireNotNull(leadAsk(lead))
+        assertEquals("env@7", ask.id)
+        assertNull(leadAsk(lead.deepCopy().apply { addProperty("parentID", "ses_parent") }))
+        val answer = Answers(mapOf("env" to ResponseField(listOf("QA"), "Hoy")))
+        val record = """{"data":$lead}"""
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            server.serve(record.replace("\"at\":7", "\"at\":8"), nodes, idle)
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            repeat(3) { assertEquals("GET", server.next().method) }
+            server.serve(record, idle, """{"sessionId":"ses_1","answered":["env@7"]}""")
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+            server.serve("{}")
+            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is HttpFailure)
+            repeat(2) { server.next() }
+            val add = server.next()
+            assertEquals("/api/openchamber/control", add.path)
+            val mark = """{"action":"lead.answer","input":{"sessionId":"ses_1","add":["env@7"]}}"""
+            assertEquals(json(mark), json(add.body.readUtf8()))
+            val send = server.next()
+            assertEquals("/api/session/ses_1/synthetic", send.path)
+            assertEquals(json("""{"answers":[{"id":"env","at":7,"question":"Destino","answer":"QA","note":"Hoy"}],
+                "suggestions":[]}"""), json(send.body.readUtf8()).obj("metadata")?.obj("openchamberLeadAnswer"))
+            assertEquals(json(mark.replace("add","remove")), json(server.next().body.readUtf8()))
+        }
+    }
 
     @Test fun quickReplyValidatesTheLatestTurnAndPostsTextOnlyOnce() = runBlocking {
         MockWebServer().use { server ->
@@ -619,7 +935,7 @@ class HubTest {
             val request = parse(pending).pending.single()
             assertEquals(session.id, request.session)
             assertTrue(request.choices.isEmpty())
-            assertThrows(IllegalArgumentException::class.java) { request.answer("once") }
+            assertThrows(IllegalArgumentException::class.java) { request.answer(Answers(decision = "once")) }
         }
     }
 
@@ -664,8 +980,8 @@ class HubTest {
             assertNull(login.getHeader("Authorization"))
             assertTrue(JsonParser.parseString(login.body.readUtf8()).asJsonObject["issueClientToken"].asBoolean)
             val (ask, question) = parse(status).pending
-            hub.reply(session, ask, "once") { true }
-            hub.reply(session, question, "dev") { true }
+            hub.reply(session, ask, ask.pick("once")) { true }
+            hub.reply(session, question, question.pick("dev")) { true }
             val calls = List(7) { server.next() }
             assertTrue(calls.all { it.getHeader("Authorization") == "Bearer oc_client_qa" })
             assertEquals("/hub/api/session/ses_1/permission/p1/reply", calls[3].path)
@@ -684,7 +1000,7 @@ class HubTest {
             val ask = parse(status).pending.first()
             repeat(4) { attempt ->
                 try {
-                    hub.reply(session, ask, "once") { attempt != 2 }
+                    hub.reply(session, ask, ask.pick("once")) { attempt != 2 || server.requestCount < 7 }
                     fail("Expected changed request")
                 } catch (_: Changed) {}
             }
@@ -703,13 +1019,14 @@ class HubTest {
                 assertEquals("/api/notifications/stream", server.next().path)
                 if (attempt == 0) {
                     server.serve(status, detail, nodes, """{"data":{"id":"ses_2","directory":"/app"}}""",
-                        """{"label":"aurora.local"}""")
+                        """{"label":"aurora.local"}""", """{"data":[]}""")
                     val board = hub.board(null)
                     assertEquals(2, board.active.size)
                     assertEquals(session, board.sessions.first())
                     assertEquals("aurora", board.sessions.last().machine)
                     repeat(4) { server.next() }
                     assertEquals("/api/client-auth/connection/candidates", server.next().path)
+                    assertEquals("/api/session/ses_1/message?order=desc&limit=50", server.next().path)
                 } else {
                     server.serve("""{"complete":true,"sessions":{},"pending":{}}""")
                     assertEquals(Board(), hub.board(null))

@@ -131,7 +131,7 @@ class IslandService : ComposeIslandProviderService() {
         recap = null
         announcing = false
         lastPeek = null
-        MainActivity.pendingSession = null
+        MainActivity.pendingLink = null
     }
 
     private fun reconcile(off: Boolean = false) {
@@ -166,10 +166,13 @@ class IslandService : ComposeIslandProviderService() {
         val checks = mutableMapOf<String, Job>()
         val unlockedAt = System.currentTimeMillis()
         var recheck = false
+        var refreshQuestions = true
+        var workflowDirectory: String? = null
         var loading: Job? = null
         var retries = 0
         refresh = {
             recheck = true
+            refreshQuestions = true
             updates.trySend(Unit)
         }
         fun disconnected(message: String) {
@@ -194,8 +197,11 @@ class IslandService : ComposeIslandProviderService() {
                 try {
                     val client = routes.select()
                     hub = client
+                    refreshQuestions = true
                     client.events().collect { update ->
                         streamProblem = null
+                        if (update.questionsChanged || update.notice != null) refreshQuestions = true
+                        update.workflowDirectory?.let { workflowDirectory = it }
                         if (update.notice != null) {
                             history = history.record(update.notice)
                             notice = update.notice
@@ -226,7 +232,9 @@ class IslandService : ComposeIslandProviderService() {
                 val previousNotice = notice
                 val previousHistory = history
                 val pin = connection.pinned
-                val next = client.board(previousNotice, previousHistory, pin)
+                val questions = refreshQuestions
+                refreshQuestions = false
+                val next = client.board(previousNotice, previousHistory, pin, questions, workflowDirectory)
                 val lockedAt = connection.lockedAt
                 val missed = if (lockedAt != 0L) {
                     val completed = client.completed(lockedAt + next.clockOffset, unlockedAt + next.clockOffset)
@@ -444,13 +452,13 @@ class IslandService : ComposeIslandProviderService() {
                         } finally {
                             refresh()
                         }
-                    }, onOpen = { id ->
+                    }, onOpen = { link ->
                         // Only Essentials can bring our activity to the foreground from a remote surface.
-                        MainActivity.pendingSession = id
+                        MainActivity.pendingLink = link
                         send { it.openApp(itemKey) }
                         main.launch {
                             delay(5_000)
-                            if (MainActivity.pendingSession == id) MainActivity.pendingSession = null
+                            if (MainActivity.pendingLink == link) MainActivity.pendingLink = null
                         }
                     }) { session, ask, value ->
                         if (current == null || hub !== current || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()

@@ -10,11 +10,21 @@ Provider de [Essentials](https://github.com/sameerasw/essentials) para ver y res
 1. Instalá Essentials y el APK de OpenChamber Island. La vista previa funciona sin conexión y sus botones son simulados.
 2. Ingresá la dirección del hub con el protocolo y el puerto, por ejemplo `http://192.168.1.20:4097` en casa o `https://hub.example.com` en Internet. Usá la IP de la máquina que corre OpenChamber: `localhost` apunta al teléfono. Ingresá la contraseña de OpenChamber o un client token `oc_client_…`. La app intercambia la contraseña por un token en `/auth/session` y guarda la URL y el token cifrados con Android Keystore.
 3. Tocá **Abrir Essentials**. Activá **Island** y, en **Island apps**, autorizá **OpenChamber Island**. Essentials comprueba la firma en cada conexión. Si ya personalizaste el orden, podés mover el provider en **Re-order**.
-4. Tocá la isla para ver las sesiones. La mano indica decisiones pendientes. Podés permitir una vez o rechazar un comando `bash` corto de una sola línea, o elegir una opción de una pregunta simple. Si la pregunta admite texto libre, **Otra respuesta en OpenChamber** abre la sesión sin enviar nada. Para eso y para otras solicitudes, instalá la app oficial de OpenChamber y conectala al mismo hub.
+4. Tocá la isla para ver las sesiones. La mano indica decisiones pendientes. Podés permitir una vez o rechazar un comando `bash` corto de una sola línea y responder preguntas desde la isla. Para usar **Abrir en OpenChamber**, instalá la app oficial y conectala al mismo hub.
 
 La línea muestra el proyecto. Al expandir, vas a ver el nombre de la máquina si el hub lo informa y la descripción de cada opción cuando esté disponible. Si el contenido no cabe, usá las flechas de la derecha. En Essentials 23.1, deslizar hacia la cámara cierra la isla.
 
 Antes de compartir pantalla, activá **Modo privado** en OpenChamber Island. La isla y Brief muestran solo estados y contadores. Para ver los detalles o responder, desactivalo en la misma pantalla. La preferencia se conserva aunque desconectes el hub y solo afecta a este provider.
+
+## Responder preguntas
+
+En una pregunta simple de dos a cinco opciones, **tocar una opción envía la respuesta**. Si admite texto libre, tocá **Otra respuesta**, escribí en la isla y tocá **Enviar**.
+
+En formularios con varias preguntas, usá **Siguiente** y **Anterior** para revisar el borrador. Podés elegir varias opciones, escribir texto o números y responder **Sí** o **No**. El editor muestra los valores iniciales y los límites de cada campo. **Enviar** se habilita en la última pregunta cuando la respuesta es válida. El borrador queda en memoria mientras seguís en el editor.
+
+También podés responder preguntas de workflows con o sin sesión, preguntas del resumen de un lead, páginas de OpenChamber pendientes o diferidas y tarjetas interactivas del último mensaje. En un workflow podés enviar solo una nota. En las tarjetas con varias decisiones podés dejar algunas sin responder. Las respuestas a tarjetas del chat y a leads reanudan la sesión con las decisiones elegidas.
+
+La isla interpreta `Choice`, `Input` y `Button` en diseños sencillos de OpenUI. En páginas HTML o con controles incompatibles, podés abrir la página completa en OpenChamber o enviar solo una nota. **Enviar la nota responde la página**. La isla no ejecuta HTML ni scripts. Los secretos, los formularios condicionales y las solicitudes que no se puedan identificar se revisan en OpenChamber. **Abrir en OpenChamber** no envía el borrador.
 
 ## Brief y Focus
 
@@ -58,7 +68,7 @@ Desde la 0.1.1, **Conectar por HTTP** acepta IP privadas, loopback, IPv6 local y
 
 ## LAN y Tailscale
 
-Si ya conectaste la isla por la LAN, instalá la 0.4.1 encima de la versión anterior. No hace falta desconectar el hub.
+Si ya conectaste la isla por la LAN, instalá el APK nuevo encima de la versión anterior. No hace falta desconectar el hub.
 
 1. Con el hub accesible por la LAN y el modo privado apagado, tocá **Agregar Tailscale**. La primera vez, la app necesita leer el `serverId` del hub desde su dirección principal.
 2. Revisá la dirección que anuncia OpenChamber o ingresá la URL del mismo hub, por ejemplo `http://100.64.0.1:4097` o `https://hub.ejemplo.ts.net`. Se admiten IP de Tailscale IPv4 e IPv6 y nombres `.ts.net`. Si la principal usa HTTPS, la segunda también debe usarlo. Para verificar una dirección manual, activá Tailscale en el teléfono.
@@ -76,7 +86,8 @@ El cambio de ruta cancela las lecturas de la conexión anterior. Se mantiene un 
 - Al bloquear, apagar la pantalla o perder el host, se cierran las conexiones y se borra **Recientes**. Se guardan la hora de bloqueo, el ID de la sesión fijada y la selección de Focus (ID de sesión o SHA-256 del directorio completo, incluida la máquina). **Desconectar** borra esos datos. No hay polling periódico ni foreground service. Las notificaciones con la pantalla apagada dependen de la app oficial y su configuración de push.
 - Al desbloquear, además de recuperar el estado activo, se consultan hasta 200 sesiones recientes. Se incluye el último turno por sesión si el hub informa su resultado y `time.idle` dentro del intervalo. Puede faltar actividad si una máquina no responde o si hubo varios turnos en la misma sesión.
 - Al llegar al umbral del aviso amarillo, la isla comprueba las marcas de tiempo del último mensaje y sus herramientas. También usa la actividad en vivo mientras la lista está abierta. Fuera de ella, los avisos dependen de los datos que conserva el hub y se vuelven a comprobar al abrir.
-- Un permiso puede cambiar sin que el servidor emita un aviso. Antes de responder se verifican de nuevo la sesión, el directorio y la solicitud completa. Si el estado está incompleto o cambió, no se envía la respuesta.
+- Al reconectar, abrir la isla o recibir avisos de preguntas o de fin de turno, se consultan las páginas diferidas y hasta 200 sesiones recientes. Los workflows independientes se buscan por aviso y en hasta 100 directorios locales. Para recuperar tarjetas sin aviso se revisan los dos últimos mensajes de hasta tres sesiones en reposo con resultado exitoso. Una página diferida puede quedar fuera del editor si la llamada original no aparece en los últimos 200 mensajes. Si el hub no emite un aviso, tocá **Actualizar**.
+- Un permiso o una pregunta puede cambiar sin aviso. Antes de responder se verifican la sesión o el workflow, el directorio, la solicitud completa y la conexión. Si el estado está incompleto o cambió, se cancela el envío. Las tarjetas de chat requieren que el último turno siga en reposo y termine en el mismo mensaje. Para los leads se registran las revisiones respondidas antes de entregar el mensaje y se intenta revertir ese registro si falla la entrega. Estas operaciones no son atómicas. Ante un error, revisá la sesión en OpenChamber.
 - **Detener** vuelve a consultar la sesión, el directorio, el estado y el inicio del turno antes de enviar `interrupt`. Si cambiaron o hay una solicitud pendiente, incluso una que la isla no reconoce, cancela el envío. La API interrumpe por sesión: un cambio de turno entre la última consulta y el POST sigue siendo posible. La app no reintenta el envío.
 - **Respuesta rápida** verifica la sesión, el directorio, el estado `idle`, la ausencia de solicitudes y los dos últimos mensajes (`idle` seguido del `assistant` del aviso en orden descendente). Si falta algún dato, cancela el envío. El POST a `/api/session/{id}/prompt` tampoco es atómico con la verificación y no se reintenta automáticamente.
 - Los avisos dependen de lo que emita el hub. El último resultado ocupa la celda durante 20 segundos. Al abrirlo, la isla pide el mensaje original si el aviso incluye su ID. Solo recupera saltos de línea si el texto coincide y respeta el recorte del aviso.
@@ -105,5 +116,7 @@ En 0.3.0 se verificaron los cambios de modelo y contexto en vivo, las cuotas con
 La actualización 0.3.0 → 0.4.0 conservó la conexión, la autorización y la sesión fijada. Se probaron el teclado en la isla, el doble toque en **Enviar** (un POST), un cambio de turno desde otro cliente (cero POST), los agentes con el padre en reposo, Focus con un permiso externo, el modo privado, las cuotas, la reconexión y las flechas con fuente al 200 %.
 
 En la actualización 0.4.0 → 0.4.1 se conservaron el acceso y la autorización de Essentials. Con dos direcciones de un hub de prueba se verificaron el cambio de Wi‑Fi a LTE y de vuelta, la pérdida de la LAN con la isla abierta, un permiso por la segunda dirección y el rechazo de un `serverId` distinto sin enviar el token. Se mantuvo un solo SSE y se cerraron el SSE y el WebSocket al bloquear. La segunda dirección se simuló dentro de `android-qa`; queda probar el túnel real en el Pixel.
+
+La actualización 0.4.1 → 0.5.0 conservó la conexión y la autorización. En la isla de Essentials se probaron la respuesta directa y la personalizada, un formulario con selección múltiple, entero y booleano, la validación de límites, el doble toque y una solicitud retirada sin aviso. También se verificaron workflows con y sin sesión, una pregunta de lead, páginas inmediatas y diferidas, dos decisiones en una tarjeta y la recuperación de una tarjeta al desbloquear. El SSE pasó de uno a cero al apagar la pantalla y volvió a uno al desbloquear.
 
 Falta probar las novedades con un hub real, medir el consumo en reposo y verificar Doze y la convivencia con Duo y Apple Music en hardware.

@@ -41,7 +41,7 @@ import okhttp3.HttpUrl
 
 class MainActivity : ComponentActivity() {
     companion object {
-        var pendingSession: String? = null
+        var pendingLink: Uri? = null
     }
 
     private val connection by lazy { Connection(this) }
@@ -50,8 +50,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         granted = HostGrantStore(this).isAuthorized(IslandSchema.DEFAULT_HOST_PACKAGE)
-        pendingSession?.let {
-            pendingSession = null
+        pendingLink?.let {
+            pendingLink = null
             openSession(it)
         }
     }
@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
                     checking = true
                     try {
                         val hub = configured.select()
-                        board = hub.board(null)
+                        board = hub.board(null, refreshQuestions = true)
                         client = hub
                         problem = null
                     } catch (e: CancellationException) {
@@ -344,9 +344,16 @@ private fun Demo() {
     val demo = when (index) {
         0 -> Board(sessions, listOf(Ask(mac.id, "a", "permission", "swift test",
             listOf(Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")))))
-        1 -> Board(sessions, listOf(Ask(pc.id, "b", "form", "¿En qué entorno corro las pruebas?",
-            listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
-                Choice("Staging", "staging", stringResource(R.string.demo_staging))), allowCustom = true)))
+        1, 4 -> {
+            val field = Question("env", stringResource(R.string.demo_environment),
+                listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
+                    Choice("Staging", "staging", stringResource(R.string.demo_staging))), custom = true)
+            val fields = if (index == 1) listOf(field) else listOf(
+                field.copy(type = "multiselect", required = true),
+                Question("runs", stringResource(R.string.demo_runs), type = "integer", custom = true,
+                    required = true, minimum = 1.toBigDecimal(), maximum = 5.toBigDecimal()))
+            Board(sessions, listOf(Ask(pc.id, "b", "form", field.title, fields = fields)))
+        }
         2 -> Board(sessions + child, turns = mapOf(mac.id to Turn(start), child.id to Turn(start + 5_000),
             pc.id to Turn(start - 300_000, retrying = true)),
             warnings = mapOf(pc.id to Warning.QUIET))
@@ -354,7 +361,7 @@ private fun Demo() {
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Vista previa · Sin conexión", Modifier.weight(1f), color = Muted, fontSize = 14.sp)
-        TextButton(onClick = { index = (index + 1) % 4 }) { Text("Siguiente") }
+        TextButton(onClick = { index = (index + 1) % 5 }) { Text(stringResource(R.string.next_question)) }
     }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {
         key(index) {
@@ -368,7 +375,7 @@ private fun Demo() {
                 focus = focus, onFocus = { focus = it }, onPrompt = { _, _ -> },
                 brief = index == 2, onPin = { pin = it }, onDismissRecap = { showRecap = false },
                 recap = if (showRecap) Recap(listOf(done), emptySet()) else null,
-                onRefresh = { index = 0 }, onOpen = { index = if (it == mac.id) 0 else 1 },
+                onRefresh = { index = 0 }, onOpen = { index = if (it.lastPathSegment == mac.id) 0 else 1 },
                 onStop = { _, _ -> }, demoChanges = listOf(FileChange("IslandPanel.kt", 18, 5))) { _, _, _ -> }
         }
     }

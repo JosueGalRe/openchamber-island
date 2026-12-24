@@ -13,7 +13,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -27,8 +29,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -51,8 +55,12 @@ internal val Warning.label get() = if (this == Warning.COMMAND) R.string.command
 val Muted = Color(0xFFB7B7BD)
 val Wash = Color(0xFF242426)
 
-fun Context.openSession(id: String) {
-    val link = Uri.Builder().scheme("openchamber").authority("session").appendPath(id).build()
+private fun sessionLink(id: String) = Uri.Builder().scheme("openchamber").authority("session").appendPath(id).build()
+
+private fun Session.link() = if (standalone) Uri.Builder().scheme("openchamber").authority("workflow-run")
+    .appendPath(id.substringAfter(':')).appendQueryParameter("dir", directory).build() else sessionLink(id)
+
+fun Context.openSession(link: Uri) {
     try {
         startActivity(Intent(Intent.ACTION_VIEW, link).setPackage("com.openchamber.app")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -144,7 +152,7 @@ private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composa
 }
 
 private data class Stop(val session: Session, val startedAt: Long)
-private enum class Page { SESSIONS, FOCUS, QUOTAS, PROMPT }
+private enum class Page { SESSIONS, FOCUS, QUOTAS, PROMPT, ANSWER }
 
 @Composable
 private fun activityLabel(tool: Tool?, retrying: Boolean): String {
@@ -295,7 +303,7 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                 Spacer(Modifier.weight(1f))
                                 if (start != null) Elapsed(start, board.clockOffset)
                             }
-                            if (brief && entry !in waiting) Pin(entry, pinned?.id == entry.id, onPin)
+                            if (brief && !entry.standalone && entry !in waiting) Pin(entry, pinned?.id == entry.id, onPin)
                             if (start != null && entry.directory.isNotBlank() && onStop != null) {
                                 IconButton(onClick = { onStop(Stop(entry, start)) }) {
                                     Icon(painterResource(R.drawable.stop),
@@ -358,7 +366,8 @@ private fun AgentGroup(parent: Session, children: List<ListedSession>, open: Boo
 private fun FocusPicker(board: Board, onFocus: (Focus) -> Unit) {
     Text(stringResource(R.string.focus), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
     Text(stringResource(R.string.focus_hint), color = Muted, fontSize = 14.sp)
-    val options = (listOfNotNull(board.pinned) + board.active + board.recent.map { it.session }).distinctBy { it.id }
+    val options = (listOfNotNull(board.pinned) + board.active + board.recent.map { it.session })
+        .filterNot { it.standalone }.distinctBy { it.id }
     if (options.isEmpty()) Text(stringResource(R.string.focus_empty), fontSize = 14.sp)
     for (session in options) {
         Subject(session, null)
@@ -398,6 +407,111 @@ private fun QuickReply(target: Finished, onTextInput: (Boolean) -> Unit, onCance
 }
 
 @Composable
+private fun QuestionEditor(ask: Ask, session: Session, padding: Dp, onTextInput: (Boolean) -> Unit,
+                           onBack: () -> Unit, onOpen: () -> Unit, onSend: (Answers) -> Unit) {
+    var index by remember(ask) { mutableIntStateOf(0) }
+    var draft by remember(ask) { mutableStateOf(Answers(ask.fields.associate {
+        it.key to if (ask.choices.isEmpty()) it.initial else it.initial.copy(picks = emptyList())
+    })) }
+    val field = ask.fields[index]
+    val input = draft.values.getValue(field.key)
+    val last = index == ask.fields.lastIndex
+    val note = last && ask.acceptsNote
+    val valid = runCatching { field.value(input) }.isSuccess
+    val ready = valid && (!last || runCatching { ask.answer(draft) }.isSuccess)
+    fun change(value: ResponseField) {
+        draft = draft.copy(values = draft.values + (field.key to value))
+    }
+    if (field.custom || field.acceptsNote || note) DisposableEffect(Unit) {
+        onTextInput(true)
+        onDispose { onTextInput(false) }
+    }
+    key(index) {
+        PanelBody(480.dp, padding, Orange) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(painterResource(R.drawable.hand), null, Modifier.size(19.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.question_number, index + 1, ask.fields.size),
+                    Modifier.weight(1f), color = Orange, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(session.machine, color = Muted, fontSize = 13.sp)
+            }
+            Subject(session, null)
+            if (index == 0) {
+                if (ask.kind in listOf("page", "later") && ask.description != field.title)
+                    Text(ask.description, color = Muted, fontSize = 14.sp)
+                ask.context?.let { Text(it, color = Muted, fontSize = 14.sp) }
+            }
+            Text(field.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            if (field.type == "note") Text(stringResource(R.string.page_note_only), color = Muted, fontSize = 14.sp)
+            val hints = listOfNotNull(
+                if (field.required) stringResource(R.string.required_answer) else null,
+                if (field.multiple) stringResource(R.string.multiple_answers) else null,
+                if (field.numeric) stringResource(if (field.type == "integer") R.string.integer_answer else R.string.number_answer) else null,
+                (field.minimum ?: field.minItems.takeIf { it > 0 })?.let { stringResource(R.string.min_answer, it.toString()) },
+                (field.maximum ?: field.maxItems)?.let { stringResource(R.string.max_answer, it.toString()) })
+            val invalid = !valid && (input.text.isNotBlank() || input.picks.isNotEmpty())
+            if (hints.isNotEmpty()) Text(hints.joinToString(" · "), color = if (invalid) Red else Muted, fontSize = 13.sp)
+            if (ask.choices.isEmpty()) for (choice in field.options) {
+                val checked = choice.value in input.picks
+                val label = if (field.type == "boolean")
+                    stringResource(if (choice.value == "true") R.string.yes_answer else R.string.no_answer) else choice.label
+                val enabled = checked || !field.multiple || field.maxItems == null || input.picks.size < field.maxItems
+                Row(Modifier.fillMaxWidth().background(Wash, RoundedCornerShape(16.dp))
+                    .toggleable(checked, enabled, if (field.multiple) Role.Checkbox else Role.RadioButton) {
+                        val picks = when {
+                            checked -> input.picks - choice.value
+                            field.multiple -> input.picks + choice.value
+                            else -> listOf(choice.value)
+                        }
+                        change(input.copy(picks = picks, text = if (field.canCombine) input.text else ""))
+                    }.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (field.multiple) Checkbox(checked, null, enabled = enabled) else RadioButton(checked, null)
+                    Column {
+                        Text(label, color = if (enabled) Color.White else Muted, fontSize = 15.sp)
+                        if (choice.recommended && !label.contains("(recommended)", ignoreCase = true))
+                            Text(stringResource(R.string.recommended_answer), color = Orange, fontSize = 13.sp)
+                        choice.description?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 18.sp) }
+                    }
+                }
+            }
+            if (field.custom) {
+                val label = when {
+                    field.revision != null || field.buttons -> R.string.answer_note
+                    field.options.isEmpty() -> R.string.your_answer
+                    else -> R.string.other_answer
+                }
+                OutlinedTextField(input.text, {
+                    change(input.copy(text = it, picks = if (field.canCombine) input.picks else emptyList()))
+                }, Modifier.fillMaxWidth(), label = { Text(stringResource(label)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = when {
+                        field.minimum == null || field.minimum.signum() < 0 -> KeyboardType.Text
+                        field.type == "integer" -> KeyboardType.Number
+                        else -> KeyboardType.Decimal
+                    }), isError = invalid, maxLines = if (field.numeric) 1 else 3)
+            }
+            if (field.acceptsNote) OutlinedTextField(input.note, { change(input.copy(note = it)) },
+                Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.choice_note)) }, maxLines = 3)
+            if (note) OutlinedTextField(draft.note, { draft = draft.copy(note = it) },
+                Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.answer_note)) }, maxLines = 3)
+            if (!ready && valid && (input.text.isNotBlank() || input.picks.isNotEmpty() || draft.note.isNotBlank() || input.note.isNotBlank()))
+                Text(stringResource(R.string.long_answer), color = Red, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Action(stringResource(if (index == 0) R.string.cancel else R.string.previous_question), Modifier.weight(1f)) {
+                    if (index == 0) onBack() else index--
+                }
+                Button({ if (last) onSend(draft) else index++ }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = ready) {
+                    Text(stringResource(if (last) R.string.send else R.string.next_question))
+                }
+            }
+            TextButton(onOpen, Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.open_session), color = Muted)
+            }
+        }
+    }
+}
+
+@Composable
 private fun Changes(files: List<FileChange>) {
     val added = files.sumOf { it.additions.toLong() }
     val removed = files.sumOf { it.deletions.toLong() }
@@ -420,7 +534,7 @@ internal fun IslandPanel(
     board: Board,
     padding: Dp = 16.dp,
     onRefresh: () -> Unit,
-    onOpen: (String) -> Unit,
+    onOpen: (Uri) -> Unit,
     hub: Hub? = null,
     live: Boolean = true,
     brief: Boolean = false,
@@ -436,7 +550,7 @@ internal fun IslandPanel(
     onPrompt: (suspend (Finished, String) -> Unit)? = null,
     demoAgents: List<ListedSession> = emptyList(),
     demoChanges: List<FileChange>? = null,
-    onReply: suspend (Session, Ask, String) -> Unit,
+    onReply: suspend (Session, Ask, Answers) -> Unit,
 ) {
     if (privateMode) {
         PanelBody(390.dp, padding, Color.White) {
@@ -518,7 +632,7 @@ internal fun IslandPanel(
         }
     }
     fun answer(session: Session, ask: Ask, choice: Choice) = submit {
-        onReply(session, ask, choice.value)
+        onReply(session, ask, ask.pick(choice.value))
         when {
             ask.kind == "form" -> "Respuesta: ${choice.label}"
             choice.value == "once" -> "Permitido una vez"
@@ -529,7 +643,15 @@ internal fun IslandPanel(
         CompositionLocalProvider(LocalContentColor provides Color.White) {
             key(ask?.key, finished, stop, page) {
                 val maxHeight = if (ask?.kind == "form") 480.dp else 390.dp
-                PanelBody(maxHeight, padding, tint) {
+                if (ask != null && ask in board.pending && ask.fields.isNotEmpty() &&
+                    (page == Page.ANSWER || ask.choices.isEmpty()) && session != null && session.directory.isNotBlank() &&
+                    board.problem == null && feedback == null && !sending) {
+                    val sent = stringResource(R.string.answer_sent)
+                    QuestionEditor(ask, session, padding, onTextInput,
+                        { if (page == Page.ANSWER) page = Page.SESSIONS else list() }, { onOpen(session.link()) }) {
+                        submit { onReply(session, ask, it); sent }
+                    }
+                } else PanelBody(maxHeight, padding, tint) {
                     if (board.problem != null) {
                         Text(board.problem, color = Red)
                         Action(stringResource(R.string.refresh), Modifier.fillMaxWidth(), onClick = onRefresh)
@@ -612,7 +734,7 @@ internal fun IslandPanel(
                                     }
                                 }
                                 if (ask.allowCustom) {
-                                    TextButton(onClick = { onOpen(session.id) }, modifier = Modifier.fillMaxWidth()) {
+                                    TextButton(onClick = { page = Page.ANSWER }, modifier = Modifier.fillMaxWidth()) {
                                         Text(stringResource(R.string.other_answer))
                                     }
                                 }
@@ -623,7 +745,7 @@ internal fun IslandPanel(
                                     page = Page.PROMPT
                                 }
                             }
-                            Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.id) }
+                            Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.link()) }
                         }
                         if (brief || recap != null || board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
                             TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) {
@@ -640,7 +762,7 @@ internal fun IslandPanel(
                             }
                         }
                     } else {
-                        SessionList(board, hub.takeIf { live }, onRefresh, onOpen, { selected = it }, { finished = it },
+                        SessionList(board, hub.takeIf { live }, onRefresh, { onOpen(sessionLink(it)) }, { selected = it }, { finished = it },
                             if (onStop == null) null else { target -> stopping = target },
                             labels, brief, onPin, recap, onDismissRecap, onProgress, focus, {
                                 if (it == Page.FOCUS && focus != null) onFocus(null) else page = it

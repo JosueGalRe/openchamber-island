@@ -54,7 +54,7 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
                 val session = board.sessions.find { it.id == ask.session }
                 Text(session?.title ?: ask.session, Modifier.weight(1f), fontSize = 14.sp)
                 Text(ask.title, color = Orange, fontSize = 13.sp)
-                if (session != null && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
+                if (session != null && !session.standalone && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
             }
         }
         for (item in recap.completed) {

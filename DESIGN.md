@@ -19,7 +19,14 @@
    result and unavailable states. Demo actions never send. Keep feedback in the
    actions' slot. Block duplicate replies and recheck the request before sending.
    Stack the option label and its 13sp secondary description inside one target.
-   Offer a text action to open the session for custom answers when allowed.
+   Keep one-tap answers for single text questions with two to five options.
+   Otra respuesta opens the shared editor in place. Show one question at a
+   time, with its position, requirements and limits. Use checkboxes for
+   multiple picks and radio buttons for single picks. Keep the draft tied
+   to the exact request across Anterior and Siguiente. Only Enviar submits
+   the draft. Enable the host keyboard while an input is available. On verified
+   HTML or unsupported OpenUI pages, explain that a note alone answers the page.
+   Leave the full page, secrets and unidentified requests to OpenChamber.
    Keep paragraph breaks in the result without revealing more than the preview.
    In the list, align elapsed time to the right of the session title. Move
    time, pin and stop below the details when space is tight. Stack

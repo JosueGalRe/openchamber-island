@@ -3,7 +3,9 @@ package io.github.josuegalre.island
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -22,6 +24,7 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
@@ -98,17 +101,22 @@ class Hub(val url: HttpUrl, val token: String) {
     private val reads = Semaphore(3)
     private val stopping = mutableMapOf<String, Long>()
     private val prompted = mutableMapOf<String, String>()
+    private val replied = mutableSetOf<String>()
+    private var extraQuestions = emptyList<Ask>()
+    private val pages = mutableMapOf<Ask, Ask>()
+    private val checkedTurns = mutableMapOf<String, Long>()
+    private var recentOverview: List<ListedSession>? = null
     private val nodes = mutableMapOf<String, String>()
     private var localName: String? = null
 
-    private fun request(path: String, query: Map<String, String> = emptyMap()) = Request.Builder()
+    private fun request(path: String, query: List<Pair<String, String>> = emptyList()) = Request.Builder()
         .url(url.newBuilder().addPathSegments(path).apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build())
         .apply { if (token.isNotEmpty()) header("Authorization", "Bearer $token") }
 
     private suspend fun json(path: String, body: JsonObject? = null, directory: String? = null,
-                             query: Map<String, String> = emptyMap(), discard: Boolean = false): JsonObject {
+                             query: List<Pair<String, String>> = emptyList(), discard: Boolean = false): JsonObject {
         val builder = request(path, query).header("Accept", "application/json")
         if (path.endsWith("/message")) builder.header("x-openchamber-part-shells", "v1")
         if (directory != null) builder.header("x-opencode-directory", URLEncoder.encode(directory, "UTF-8").replace("+", "%20"))
@@ -187,7 +195,7 @@ class Hub(val url: HttpUrl, val token: String) {
 
     // Bound optional lookups and keep their failures out of the stream's connection state.
     private suspend fun displayData(path: String, directory: String? = null,
-                                    query: Map<String, String> = emptyMap()): JsonObject? = try {
+                                    query: List<Pair<String, String>> = emptyList()): JsonObject? = try {
         withTimeoutOrNull(1_500) { json(path, directory = directory, query = query) }
     } catch (e: CancellationException) {
         throw e
@@ -196,7 +204,7 @@ class Hub(val url: HttpUrl, val token: String) {
     }
 
     private suspend fun messages(session: Session, limit: Int, cursor: String? = null) =
-        displayData("api/session/${session.id}/message", session.directory, mapOf(
+        displayData("api/session/${session.id}/message", session.directory, listOf(
             (if (cursor == null) "order" to "desc" else "cursor" to cursor), "limit" to limit.toString()))
 
     internal suspend fun catalog(directory: String): Map<String, CatalogModel> {
@@ -233,10 +241,11 @@ class Hub(val url: HttpUrl, val token: String) {
         return data?.quota(id) ?: Quota(id, emptyList())
     }
 
-    internal suspend fun overview() = displayData("api/session", query = mapOf("limit" to "200"))
-        ?.let(::listedSessions).orEmpty()
+    private suspend fun recentSessions() = displayData("api/session", query = listOf("limit" to "200"))
 
-    internal suspend fun completed(since: Long, until: Long) = completions(overview(), since, until)
+    internal suspend fun overview() = recentSessions()?.let(::listedSessions).orEmpty()
+
+    internal suspend fun completed(since: Long, until: Long) = completions(recentOverview ?: overview(), since, until)
 
     internal suspend fun progress(session: Session, turn: Turn, observed: () -> Long): Progress? {
         val page = reads.withPermit { messages(session, 1) } ?: return null
@@ -269,7 +278,7 @@ class Hub(val url: HttpUrl, val token: String) {
         return try {
             val prompt = withTimeoutOrNull(1_500) { promptFor(session, id) } ?: return null
             val reply = displayData("api/session/${session.id}/diff", session.directory,
-                mapOf("from" to prompt, "context" to "0")) ?: return null
+                listOf("from" to prompt, "context" to "0")) ?: return null
             if (!reply.has("data")) return null
             reply.objects("data").map {
                 FileChange(it.text("file") ?: return null,
@@ -298,7 +307,7 @@ class Hub(val url: HttpUrl, val token: String) {
         }
         val ticket = withTimeoutOrNull(1_500) { json("auth/url-token", JsonObject()).text("token") }
             ?: throw IOException()
-        val request = request("api/global/event/ws", mapOf("oc_url_token" to ticket))
+        val request = request("api/global/event/ws", listOf("oc_url_token" to ticket))
             .removeHeader("Authorization")
             .header("Origin", url.newBuilder().encodedPath("/").build().toString().removeSuffix("/")).build()
         val socket = http.newWebSocket(request, object : WebSocketListener() {
@@ -347,8 +356,8 @@ class Hub(val url: HttpUrl, val token: String) {
         return restoreLineBreaks(notice.message, text)
     }
 
-    private suspend fun session(id: String, withModel: Boolean = false): Session {
-        val data = json("api/session/$id").getAsJsonObject("data")
+    private suspend fun session(id: String, withModel: Boolean = false, record: JsonObject? = null): Session {
+        val data = record ?: sessionData(id)
         require(data.text("id") == id)
         if (withModel) data.sessionModel()?.let { models[id] = it }
         val dir = data.directory()
@@ -370,11 +379,101 @@ class Hub(val url: HttpUrl, val token: String) {
             if (node == null) localName ?: url.host else nodes[node] ?: node, data.parentId())
     }
 
-    suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList(), pin: String? = null): Board {
+    private suspend fun sessionData(id: String) = json("api/session/$id").getAsJsonObject("data")
+
+    private suspend fun later(): List<Ask>? {
+        val data = displayData("api/openchamber/render/later") ?: return null
+        return runCatching {
+            data.objects("pages").mapNotNull { entry ->
+                if (entry.text("status") != "open") return@mapNotNull null
+                val id = entry.text("callID")?.takeIf(identifier::matches) ?: return@mapNotNull null
+                val session = entry.text("sessionID")?.takeIf(identifier::matches) ?: return@mapNotNull null
+                Ask(session, id, "later", "OpenChamber", source = entry)
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun loadPage(session: Session, ask: Ask): Ask? {
+        if (session.directory.isBlank()) return null
+        val runId = workflowPage.matchEntire(ask.id)?.groupValues?.get(1)
+        if (runId != null) {
+            val data = displayData("api/openchamber/workflows", session.directory, listOf("sessionId" to session.id))
+            return runCatching {
+                val run = data?.objects("runs")?.singleOrNull { it.text("id") == runId } ?: return null
+                ask.workflow(run, session.directory)
+            }.getOrNull()
+        }
+        var cursor: String? = null
+        repeat(if (ask.kind == "later") 4 else 1) {
+            val page = messages(session, 50, cursor) ?: return null
+            val items = runCatching { page.objects("data") }.getOrNull() ?: return null
+            ask.rendered(items)?.let { return it }
+            cursor = page.obj("cursor")?.text("next") ?: return null
+        }
+        return null
+    }
+
+    private suspend fun standalone(directories: List<String>): List<Ask>? {
+        if (directories.isEmpty()) return emptyList()
+        val data = displayData("api/openchamber/workflows", query = directories.take(100).map { "directory" to it })
+            ?: return null
+        return runCatching {
+            data.objects("runs").filter { it.directory() in directories }.flatMap { it.standaloneQuestions() }
+        }.getOrNull()
+    }
+
+    private suspend fun discover(workflowDirectory: String?, state: Status, notice: ResultNotice?) = coroutineScope {
+        val deferred = async { later() }
+        val listing = recentSessions()
+        val rows = runCatching { listing?.objects("data") }.getOrNull()
+        recentOverview = listing?.let(::listedSessions)
+        val directories = (listOfNotNull(workflowDirectory) +
+            extraQuestions.filter { it.kind == "workflow" }.map { it.source.directory() } +
+            rows.orEmpty().map { it.directory() }).filter { it.isNotBlank() && !it.startsWith("/nodes/") }.distinct()
+        val workflows = async { standalone(directories) }
+        // A ready notice may have arrived while the screen was off. Only inspect recent idle turns.
+        val idle = state.idle - state.ids
+        val latest = rows.orEmpty().filter { it.text("id") in idle && it.acceptsChatAnswer() &&
+            it.text("outcome") == "succeeded" && it.obj("time")?.number("idle") != null }
+            .sortedByDescending { it.obj("time")?.number("idle") }.take(3).associateBy { it.text("id")!! }
+        val activeCards = extraQuestions.filter { it.kind == "inline" && it.session in idle }.associateBy { it.session }
+        checkedTurns.keys.retainAll(latest.keys)
+        val ready = notice?.takeIf { !it.failed && it.session in idle }
+        val cards = (latest.keys + activeCards.keys + listOfNotNull(ready?.session)).map { id ->
+            async {
+                val row = latest[id] ?: rows?.find { it.text("id") == id }
+                    ?: displayData("api/session/$id")?.obj("data")?.takeIf { it.text("id") == id } ?: return@async null
+                if (!row.acceptsChatAnswer() || row.directory().isBlank()) return@async null
+                val at = row.obj("time")?.number("idle")
+                val previous = activeCards[id]
+                if (at != null && checkedTurns[id] == at) return@async null
+                val target = Session(id, id, row.directory(), "")
+                val tail = reads.withPermit { messages(target, 2) } ?: return@async previous
+                val messages = runCatching { tail.objects("data") }.getOrNull() ?: return@async previous
+                val ask = inlineAsk(id, messages)
+                if (at != null && ask == null && messages.firstOrNull()?.text("type") == "idle") checkedTurns[id] = at
+                ask
+            }
+        }
+        val open = deferred.await()
+        val runs = workflows.await()
+        val inline = cards.mapNotNull { it.await() }
+        val previous = extraQuestions
+        extraQuestions = (rows?.mapNotNull(::leadAsk) ?: previous.filter { it.kind == "lead" }) +
+            (open ?: previous.filter { it.kind == "later" }) +
+            (runs ?: previous.filter { it.kind == "workflow" }) + inline
+    }
+
+    suspend fun board(notice: ResultNotice?, history: List<ResultNotice> = emptyList(), pin: String? = null,
+                      refreshQuestions: Boolean = false, workflowDirectory: String? = null): Board {
         val state = status()
+        if (refreshQuestions) discover(workflowDirectory, state, notice)
+        extraQuestions = extraQuestions.filter { it.kind != "inline" || it.session in state.idle && it.session !in state.ids }
+        val requests = state.pending + extraQuestions
+        val pendingIds = requests.map { it.session }.toSet()
         val offset = state.serverTime?.minus(System.currentTimeMillis()) ?: 0L
-        val result = notice?.takeUnless { it.session in state.ids }
-        val ids = state.ids + listOfNotNull(result?.session)
+        val result = notice?.takeUnless { it.session in state.ids || it.session in pendingIds }
+        val ids = pendingIds + state.running.keys + listOfNotNull(result?.session)
         val pinned = pin?.takeIf(identifier::matches)
         known.keys.retainAll(ids + history.map { it.session } + listOfNotNull(pinned))
         prompted.keys.retainAll(known.keys)
@@ -384,16 +483,34 @@ class Hub(val url: HttpUrl, val token: String) {
         turns = state.running
         models.keys.retainAll(known.keys)
         stopping.keys.retainAll(state.running.keys)
-        suspend fun lookup(id: String) =
-            known[id] ?: try {
+        suspend fun lookup(id: String): Session {
+            if (id.startsWith("workflow-run:")) {
+                val info = requests.first { it.session == id }.source
+                return Session(id, requireNotNull(info.text("name")), info.directory(), localName ?: url.host)
+            }
+            return known[id] ?: try {
                 session(id, withModel = true).also { known[id] = it }
             } catch (_: IOException) {
                 Session(id, id, "", "Sin identificar")
             }
+        }
         val sessions = ids.map { lookup(it) }
+        if (refreshQuestions) pages.clear() else pages.keys.retainAll(requests.toSet())
+        val pending = coroutineScope {
+            val unresolved = requests.filter { (it.kind == "page" || it.kind == "later") && it !in pages }
+            val details = unresolved.distinct().associateWith { ask ->
+                async {
+                    val target = sessions.first { it.id == ask.session }
+                    reads.withPermit { loadPage(target, ask) } ?: ask
+                }
+            }
+            for ((ask, detail) in details) pages[ask] = detail.await()
+            requests.map { pages[it] ?: it }
+        }
+        replied.retainAll(pending.map { it.key }.toSet())
         val recent = history.map { Finished(lookup(it.session), it) }
         val fixed = pinned?.let { lookup(it) }
-        return Board(sessions, state.pending, result, turns = state.running, clockOffset = offset,
+        return Board(sessions, pending, result, turns = state.running, clockOffset = offset,
             recent = recent, pinned = fixed, models = models.mapValues { (id, model) -> model.copy(tokens = state.context[id]) })
     }
 
@@ -430,11 +547,71 @@ class Hub(val url: HttpUrl, val token: String) {
         if (!interrupted.asBoolean) throw TurnChanged()
     }
 
-    suspend fun reply(session: Session, ask: Ask, value: String, stillActive: () -> Boolean) {
-        val body = ask.answer(value)
-        if (session.directory.isBlank() || session.id != ask.session ||
-            session(session.id) != session || status().pending.singleOrNull { it.key == ask.key } != ask ||
-            !stillActive()) throw Changed()
-        json("api/session/${session.id}/${ask.kind}/${ask.id}/reply", body, session.directory, discard = true)
+    suspend fun reply(session: Session, ask: Ask, answers: Answers, stillActive: () -> Boolean) {
+        val body = ask.answer(answers)
+        val id = session.id
+        if (id != ask.session || session.directory.isBlank() || ask.key in replied || !stillActive()) throw Changed()
+        val record = if (session.standalone) {
+            if (ask.kind != "workflow" || session.directory != ask.source.directory() ||
+                session.title != ask.source.text("name")) throw Changed()
+            null
+        } else {
+            if (!identifier.matches(id)) throw Changed()
+            val data = sessionData(id)
+            if (session(id, record = data) != session) throw Changed()
+            data
+        }
+        val state = status()
+        val pending = state.pending.singleOrNull { it.session == id && it.id == ask.id &&
+            it.kind == (if (ask.kind == "workflow") "page" else ask.kind) }
+        val current = when (ask.kind) {
+            "form", "permission" -> pending
+            "workflow", "page" -> if (session.standalone)
+                standalone(listOf(session.directory))?.singleOrNull { it.key == ask.key }
+            else pending?.let { loadPage(session, it) }
+            "later" -> later()?.singleOrNull { it.key == ask.key }?.let { loadPage(session, it) }
+            "lead" -> record?.let(::leadAsk)
+            "inline" -> if (id in state.idle && id !in state.ids && record?.acceptsChatAnswer() == true) messages(session, 2)?.let {
+                inlineAsk(id, it.objects("data"))
+            } else null
+            else -> null
+        }
+        if (current != ask || !stillActive() || !replied.add(ask.key)) throw Changed()
+        val path = when (ask.kind) {
+            "page", "later" -> "api/openchamber/render/answer"
+            "workflow" -> "api/openchamber/workflows/${ask.id.split(':').takeLast(2).first()}/answer"
+            "inline", "lead" -> {
+                // OpenChamber reads the input timestamp from the first 12 hex digits.
+                val stamp = ((System.currentTimeMillis() shl 12) and 0xffffffffffffL).toString(16).padStart(12, '0')
+                body.addProperty("id", "msg_$stamp" + UUID.randomUUID().toString().replace("-", "").take(14))
+                "api/session/$id/synthetic"
+            }
+            else -> "api/session/$id/${ask.kind}/${ask.id}/reply"
+        }
+        suspend fun mark(change: String, keys: List<String>) =
+            json("api/openchamber/control", JsonObject().apply {
+                addProperty("action", "lead.answer")
+                add("input", JsonObject().apply {
+                    addProperty("sessionId", id)
+                    add(change, keys.array())
+                })
+            }, session.directory)
+        var marked = emptyList<String>()
+        try {
+            if (ask.kind == "lead") {
+                val revisions = ask.fields.filter { it.value(answers.values[it.key] ?: ResponseField()) != null }
+                    .map { "${it.key}@${it.revision}" }
+                val saved = mark("add", revisions)
+                if (saved.text("sessionId") != id) throw Changed()
+                val confirmed = saved.getAsJsonArray("answered")?.map { it.string() }.orEmpty()
+                marked = revisions.filter { it in confirmed }
+                if (marked != revisions || !stillActive()) throw Changed()
+            }
+            json(path, body, session.directory, discard = true)
+        } catch (e: Exception) {
+            if (marked.isNotEmpty() && e !is CancellationException && stillActive()) mark("remove", marked)
+            throw e
+        }
+        extraQuestions = extraQuestions.filterNot { it.key == ask.key }
     }
 }

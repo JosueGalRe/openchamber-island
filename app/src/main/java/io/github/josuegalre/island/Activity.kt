@@ -18,41 +18,48 @@ private val unsafe = Regex("[\\p{Cc}\\p{Cf}]")
 data class Session(val id: String, val title: String, val directory: String, val machine: String,
                    val parent: String? = null) {
     val project get() = directory.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
+    val standalone get() = id.startsWith("workflow-run:")
 }
 
-data class Choice(val label: String, val value: String, val description: String? = null)
+data class Choice(val label: String, val value: String, val description: String? = null,
+                  val recommended: Boolean = label.contains("(recommended)", ignoreCase = true),
+                  val buttonValue: String? = null)
 
 data class Ask(
     val session: String,
     val id: String,
     val kind: String,
     val description: String,
-    val choices: List<Choice>,
-    val field: String? = null,
+    val permissions: List<Choice> = emptyList(),
     val source: JsonObject = JsonObject(),
-    val allowCustom: Boolean = false,
+    val fields: List<Question> = emptyList(),
+    val context: String? = null,
+    val messageId: String? = null,
 ) {
     val key get() = "$session/$kind/$id"
+    val choices get() = if (kind == "permission") permissions else fields.singleOrNull()
+        ?.takeIf { kind == "form" && it.type == "string" && it.options.size in 2..5 }?.options.orEmpty()
+    val allowCustom get() = fields.singleOrNull()?.custom == true
     val title get() = when (kind) {
         "permission" -> "Permiso"
         "form" -> "Pregunta"
-        else -> "Revisar en OpenChamber"
+        else -> if (fields.isNotEmpty()) "Pregunta" else "Revisar en OpenChamber"
     }
 
-    fun answer(value: String): JsonObject {
+    fun pick(value: String): Answers {
         require(choices.any { it.value == value })
-        return JsonObject().apply {
-            if (kind == "permission") addProperty("decision", value)
-            else add("answer", JsonObject().apply { addProperty(requireNotNull(field), value) })
-        }
+        return if (kind == "permission") Answers(decision = value)
+        else Answers(mapOf(fields.single().key to ResponseField(listOf(value))))
     }
 }
 
 private fun reviewAsk(session: String, id: String, kind: String, data: JsonObject) =
     Ask(session, id, kind, "Abrí la sesión para revisar la solicitud.", emptyList(), source = data)
 
+internal val workflowPage = Regex("workflow:(?:panel:)?([a-zA-Z0-9_-]{1,160}):([a-zA-Z0-9_-]{1,160})")
+
 private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
-    val id = data.text("id")?.takeIf(identifier::matches) ?: return null
+    val id = data.text("id")?.takeIf { identifier.matches(it) || kind == "page" && workflowPage.matches(it) } ?: return null
     if (data.text("sessionID") != session) return null
     fun review() = reviewAsk(session, id, kind, data)
     if (kind == "permission") {
@@ -69,18 +76,8 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
         ), source = data)
     }
     if (kind == "form") {
-        val field = data.objects("fields").singleOrNull() ?: return review()
-        val key = field.text("key") ?: return review()
-        val question = field.text("description") ?: field.text("title") ?: return review()
-        val options = field.objects("options")
-        if (field.text("type") != "string" || options.size !in 2..5) return review()
-        val choices = options.map {
-            val value = it.text("value") ?: return review()
-            Choice(it.text("label") ?: value, value, it.text("description"))
-        }
-        if (choices.distinctBy { it.label }.size != choices.size) return review()
-        val custom = field["custom"]?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean }
-        return Ask(session, id, kind, question, choices, key, data, allowCustom = custom == true)
+        val fields = formFields(data) ?: return review()
+        return Ask(session, id, kind, fields.first().title, source = data, fields = fields)
     }
     return review()
 }
@@ -101,7 +98,7 @@ fun parseStatus(json: JsonObject): Status {
         for ((id, value) in json.getAsJsonObject("sessions").entrySet()) {
             val state = value.asJsonObject
             val status = state.text("status")
-            if (status == "idle") idle.add(id)
+            if (identifier.matches(id) && status == "idle") idle.add(id)
             if (identifier.matches(id) && (status == "busy" || status == "retry")) {
                 put(id, Turn(state.number("turnStartedAt")?.takeIf { it > 0 }, status == "retry"))
             }
@@ -137,7 +134,8 @@ data class FileChange(val path: String, val additions: Int, val deletions: Int)
 internal fun List<ResultNotice>.record(notice: ResultNotice) =
     (listOf(notice) + filterNot { it.session == notice.session }).take(10)
 
-data class Update(val notice: ResultNotice? = null)
+data class Update(val notice: ResultNotice? = null, val questionsChanged: Boolean = false,
+                  val workflowDirectory: String? = null)
 
 private val markdownLink = Regex("""!?\[([^\]]*)]\([^)]*\)""")
 
@@ -160,12 +158,17 @@ internal fun restoreLineBreaks(preview: String, source: String): String {
 fun parseEvent(data: String): Update? {
     val event = JsonParser.parseString(data).asJsonObject
     return when (event.text("type")) {
-        "openchamber:notification-stream-ready", "openchamber:session-status" -> Update()
+        "openchamber:notification-stream-ready" -> Update()
+        "openchamber:session-status" -> Update(questionsChanged = event.obj("properties")?.text("status") == "idle")
+        "openchamber:render-later.updated", "openchamber:workflow-run",
+        "openchamber:page-waiting", "openchamber:page-settled" -> Update(questionsChanged = true)
         "openchamber:session-activity" -> if (event.getAsJsonObject("properties").text("phase") == "idle") null else Update()
         "openchamber:notification" -> {
             val info = event.getAsJsonObject("properties")
-            val id = info.text("sessionId")?.takeIf(identifier::matches) ?: return Update()
             val kind = info.text("kind")
+            if (kind == "question") return Update(questionsChanged = true,
+                workflowDirectory = info.text("directory")?.takeIf { info.text("workflowRunId") != null })
+            val id = info.text("sessionId")?.takeIf(identifier::matches) ?: return Update()
             if (kind != "ready" && kind != "error") return Update()
             val body = info.text("body")
             val messageId = info.text("messageId")?.takeIf(identifier::matches)
