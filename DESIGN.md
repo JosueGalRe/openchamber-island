@@ -1,6 +1,6 @@
 # OpenChamber Island
 
-1. **Reference.** Native translation of the Pixel mockup and OpenChamber for Droppy.
+1. **Reference.** Native Android Dynamic Island translation of OpenChamber for Droppy.
    Keep music and the camera clear. Essentials owns placement, expansion and gestures.
 2. **Hierarchy.** A single compact cell shows the white cube and active count, or the
    raised hand and decision count. The line names the event and project, falling
@@ -35,7 +35,7 @@
    ahead of the model in red or yellow), with the measured context percentage
    pinned to the right in monospace beneath the elapsed time so it is never
    truncated. Show a third line only for pending requests, warnings, retries or
-   an active tool—omit generic "En curso".
+   an active tool—omit generic "In progress".
    Pair a yellow warning triangle with the reason (5 min quiet, 10 min command,
    or a tool failing 3+ times in a row).
    Sort active sessions with pending decisions, failures and warnings above
@@ -50,35 +50,36 @@
    for running sessions, opening a dedicated queue composer (`delivery: "queue"`).
    Keep Detener and Cancelar in the confirmation with project, machine and session.
    Keep that turn fixed until the user leaves. Never interrupt from a row tap.
-   Separate active sessions and Recientes into segmented tabs (Activas /
-   Recientes) when both are non-empty, keeping a small orange indicator on
-   Activas if decisions are pending while viewing Recientes. Paginate long lists
-   in discrete full-width pages with 48dp Anterior / Siguiente controls below
-   the rows so rows are never sliced mid-line. Use the existing success, update
-   and failure symbols. Suppress owned child sessions (`operator-child`,
-   `workflow-agent`, subagents) from result banners, Recientes and unlock recap.
-   Show a lead's user-triggered replies in #7CC4FF with the
-   speech bubble and Actualización de lead instead of green Listo, and keep its
-   autonomous wakes quiet unless they fail or ask a question. Show short news
-   banners for limit failovers, workflow completions/failures, scheduled task
-   failures and linked pull requests. Opening a result
-   pins it; its change count opens a scrollable list of paths with additions and
-   deletions. Keep navigation outside live labels.
+   Separate active sessions and Recent into segmented tabs (Active / Recent)
+   when both are non-empty, keeping a small orange indicator on Active if
+   decisions are pending while viewing Recent. Paginate long lists in discrete
+   full-width pages with 48dp Previous / Next controls below the rows so rows
+   are never sliced mid-line. Use the existing success, update and failure
+   symbols. Suppress owned child sessions (`operator-child`, `workflow-agent`,
+   subagents) from result banners, Recent and unlock recap.
+   Show a lead's user-triggered replies in #7CC4FF with the speech bubble and
+   Lead update instead of green Done, and keep its autonomous wakes quiet unless
+   they fail or ask a question. Show short news banners for limit failovers,
+   workflow completions/failures, scheduled task failures and linked pull
+   requests. Opening a result pins it; its change count opens a scrollable list
+   of paths with additions and deletions. Keep navigation outside live labels.
    On unlock, use a single inset summary with pending requests and completed
    sessions, excluding autonomous lead wakes unless they failed. Let the user
    dismiss it. In Brief, keep a pinned session first even when idle. Give the
    pin its own 48dp target and fill it when selected.
    Show the connection state beneath the summary. Put Focus (with 30-min silence
-   toggle) and Cuotas at the top of Brief. Group limits by machine and provider
+   toggle) and Quotas at the top of Brief. Group limits by machine and provider
    on a separate page with local reset times. Keep decisions outside Focus
    filters, 30-min silence and collapsed groups.
    Nest agents below their parent with a disclosure and a completed count.
    In a result, open a separate editor for quick replies. Contextual preset
-   chips fill the field (omit presets on a non-failed lead update); only Enviar
+   chips fill the field (omit presets on a non-failed lead update); only Send
    submits. Hide details and actions in private mode.
-   In setup, show the active route (LAN, Tailscale or Relay) beside the
-   connection status, notification category switches, 30-min silence, and
-   Material 3 dialogs for Tailscale and Private Relay. Hide addresses in private mode.
+   In setup, provide an in-app language picker (English default, Spanish
+   optional, or System via Android per-app locales), show the active route
+   (LAN, Tailscale or Relay) beside the connection status, notification category
+   switches, 30-min silence, and Material 3 dialogs for Tailscale and Private
+   Relay. Hide addresses in private mode.
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options

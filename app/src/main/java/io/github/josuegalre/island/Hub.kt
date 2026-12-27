@@ -1,5 +1,6 @@
 package io.github.josuegalre.island
 
+import android.content.Context
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
@@ -35,19 +36,36 @@ class Changed : Exception()
 class TurnChanged : Exception()
 
 fun Exception.explanation() = when (this) {
-    is Changed -> "La solicitud cambió o ya se respondió."
-    is Incomplete -> "El hub sigue sincronizando."
+    is Changed -> "The request changed or was already answered."
+    is Incomplete -> "The hub is still syncing."
     is MachineUnheard -> when (reach) {
-        MachineReach.REFUSED -> "$machine rechazó la conexión del hub."
-        MachineReach.NEEDS_UPDATE -> "$machine requiere actualizar OpenChamber."
-        else -> "$machine no responde en el hub."
+        MachineReach.REFUSED -> "$machine refused the hub connection."
+        MachineReach.NEEDS_UPDATE -> "$machine requires an OpenChamber update."
+        else -> "$machine is not responding on the hub."
     }
-    is RelayError.Closed -> if (isDuplicateClient) "Otro dispositivo tomó la conexión por Relay." else "Se cerró la conexión por Relay."
-    is RelayError.HandshakeTimeout -> "El hub no respondió por Relay."
-    is RelayError -> "Sin conexión por Relay con el hub."
-    is HttpFailure -> if (code == 401 || code == 403) "Revisá el acceso al hub." else "El hub respondió HTTP $code."
-    is IOException -> "Sin conexión con el hub."
-    else -> "No se pudo verificar el estado."
+    is RelayError.Closed -> if (isDuplicateClient) "Another device took over the Relay connection." else "Relay connection closed."
+    is RelayError.HandshakeTimeout -> "The hub did not respond over Relay."
+    is RelayError -> "No Relay connection to the hub."
+    is HttpFailure -> if (code == 401 || code == 403) "Check your hub credentials." else "The hub returned HTTP $code."
+    is IOException -> "Cannot reach the hub."
+    else -> "Could not verify status."
+}
+
+fun Exception.explanation(context: Context): String = when (this) {
+    is Changed -> context.getString(R.string.err_changed)
+    is Incomplete -> context.getString(R.string.err_incomplete)
+    is MachineUnheard -> when (reach) {
+        MachineReach.REFUSED -> context.getString(R.string.err_machine_refused, machine)
+        MachineReach.NEEDS_UPDATE -> context.getString(R.string.err_machine_update, machine)
+        else -> context.getString(R.string.err_machine_unheard, machine)
+    }
+    is RelayError.Closed -> context.getString(if (isDuplicateClient) R.string.err_relay_duplicate else R.string.err_relay_closed)
+    is RelayError.HandshakeTimeout -> context.getString(R.string.err_relay_timeout)
+    is RelayError -> context.getString(R.string.err_relay_generic)
+    is HttpFailure -> if (code == 401 || code == 403) context.getString(R.string.err_http_auth)
+        else context.getString(R.string.err_http_code, code)
+    is IOException -> context.getString(R.string.err_no_connection)
+    else -> context.getString(R.string.err_unknown)
 }
 
 fun hubAddress(input: String): HttpUrl {

@@ -1,8 +1,10 @@
 package io.github.josuegalre.island
 
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -46,10 +48,17 @@ class MainActivity : ComponentActivity() {
 
     private val connection by lazy { Connection(this) }
     private var granted by mutableStateOf(false)
+    private var language by mutableStateOf(AppLanguage.SYSTEM)
+
+    override fun attachBaseContext(newBase: Context) {
+        val saved = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) AppLanguage.read(newBase) else AppLanguage.SYSTEM
+        super.attachBaseContext(newBase.localized(saved))
+    }
 
     override fun onResume() {
         super.onResume()
         granted = HostGrantStore(this).isAuthorized(IslandSchema.DEFAULT_HOST_PACKAGE)
+        language = AppLanguage.read(this)
         pendingLink?.let {
             pendingLink = null
             openSession(it)
@@ -58,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        language = AppLanguage.read(this)
         enableEdgeToEdge(SystemBarStyle.dark(0), SystemBarStyle.dark(0))
         if (!BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
@@ -68,12 +78,43 @@ class MainActivity : ComponentActivity() {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Image(painterResource(R.drawable.cube), null, Modifier.size(36.dp))
                             Column {
-                                Text("OpenChamber Island", fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
-                                Text(if (granted) "Autorizado en Essentials" else "Sin autorizar en Essentials",
+                                Text(stringResource(R.string.app_name), fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
+                                Text(stringResource(if (granted) R.string.essentials_authorized else R.string.essentials_unauthorized),
                                     color = if (granted) Green else Muted, fontSize = 14.sp)
                             }
                         }
+                        LanguageSelector(language) { picked ->
+                            if (picked != language) {
+                                language = picked
+                                AppLanguage.apply(this@MainActivity, picked)
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) recreate()
+                            }
+                        }
                         Setup()
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun LanguageSelector(selected: AppLanguage, onSelect: (AppLanguage) -> Unit) {
+        val options = listOf(
+            AppLanguage.ENGLISH to R.string.language_english,
+            AppLanguage.SPANISH to R.string.language_spanish,
+            AppLanguage.SYSTEM to R.string.language_system,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(R.string.language_label), color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                options.forEachIndexed { index, (option, labelRes) ->
+                    SegmentedButton(
+                        selected = selected == option,
+                        onClick = { onSelect(option) },
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(labelRes), fontSize = 14.sp, maxLines = 1)
                     }
                 }
             }
@@ -118,7 +159,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                problem = e.explanation()
+                problem = e.explanation(this@MainActivity)
                 return@LaunchedEffect
             }
             routes = configured
@@ -143,7 +184,7 @@ class MainActivity : ComponentActivity() {
                             throw e
                         } catch (e: Exception) {
                             active?.close()
-                            problem = e.explanation()
+                            problem = e.explanation(this@MainActivity)
                         } finally {
                             checking = false
                         }
@@ -157,14 +198,14 @@ class MainActivity : ComponentActivity() {
         if (!saved) {
             val base = remember(url) { runCatching { hubAddress(url) }.getOrNull() }
             val localHttp = base?.isHttps == false
-            Text("Conectá tu hub para ver las sesiones de todas sus máquinas.", color = Muted)
+            Text(stringResource(R.string.connect_hub_hint), color = Muted)
             OutlinedTextField(url, { url = it; problem = null }, Modifier.fillMaxWidth(), enabled = !checking,
                 label = { Text(stringResource(R.string.hub_address)) },
                 placeholder = { Text(stringResource(R.string.hub_example)) },
                 singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
             if (localHttp) Text(stringResource(R.string.http_warning), color = Orange, fontSize = 14.sp)
             OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), enabled = !checking,
-                label = { Text("Contraseña o client token") }, singleLine = true,
+                label = { Text(stringResource(R.string.password_or_token)) }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
             Button({
@@ -192,7 +233,7 @@ class MainActivity : ComponentActivity() {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        problem = e.explanation()
+                        problem = e.explanation(this@MainActivity)
                     } finally {
                         secret = ""
                         checking = false
@@ -208,7 +249,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text((client?.url ?: routes?.primary?.url)?.takeUnless { privateMode }
-                    ?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
+                    ?.let { if (it.isHttps) it.host else it.toString() } ?: stringResource(R.string.hub_fallback),
                     Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = {
                     client?.close()
@@ -218,7 +259,7 @@ class MainActivity : ComponentActivity() {
                     board = Board()
                     problem = null
                     saved = false
-                }, enabled = !checking) { Text("Desconectar", color = Red) }
+                }, enabled = !checking) { Text(stringResource(R.string.disconnect), color = Red) }
             }
         }
         if (!saved) problem?.let { Text(it, color = Red) }
@@ -287,15 +328,15 @@ class MainActivity : ComponentActivity() {
                     revision++
                 }
             }
-            if (!granted) Text("En Essentials, activá OpenChamber Island en Island → Island apps.", color = Muted)
+            if (!granted) Text(stringResource(R.string.essentials_enable_hint), color = Muted)
             OutlinedButton(onClick = {
                 val island = Intent(Intent.ACTION_VIEW, Uri.parse("essentials://open/island")).setPackage(IslandSchema.DEFAULT_HOST_PACKAGE)
                 val launch = island.takeIf { it.resolveActivity(packageManager) != null }
                     ?: packageManager.getLaunchIntentForPackage(IslandSchema.DEFAULT_HOST_PACKAGE)
-                if (launch != null) startActivity(launch) else problem = "Instalá Essentials primero."
-            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Abrir Essentials") }
+                if (launch != null) startActivity(launch) else problem = getString(R.string.install_essentials_first)
+            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.open_essentials)) }
             Text(when {
-                problem != null -> "Estado del hub"
+                problem != null -> stringResource(R.string.hub_status)
                 client == null -> stringResource(R.string.connecting)
                 client?.isRelayed == true && !privateMode -> stringResource(R.string.connected_relay)
                 configured?.hasRemoteRoute == true && !privateMode -> stringResource(
@@ -505,9 +546,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Demo() {
     var index by remember { mutableIntStateOf(0) }
-    val mac = Session("demo", "Ajustar la isla compacta", "/openchamber-droplet", "aurora")
-    val pc = Session("test", "Validar el login", "/nodes/aabbccddeeff/web", "SV5")
-    val lead = Session("lead", stringResource(R.string.demo_lead), "/openchamber", "aurora", isLead = true)
+    val mac = Session("demo", stringResource(R.string.demo_session_island), "/workspace/mobile", "workstation")
+    val pc = Session("test", stringResource(R.string.demo_session_login), "/nodes/aabbccddeeff/web", "build-pc")
+    val lead = Session("lead", stringResource(R.string.demo_lead), "/openchamber", "workstation", isLead = true)
     val child = mac.copy(id = "agent", title = stringResource(R.string.demo_agent), parent = mac.id)
     val sessions = listOf(mac, pc)
     val start = remember { System.currentTimeMillis() - 83_000 }
@@ -518,18 +559,24 @@ private fun Demo() {
         directory = mac.directory,
         machine = mac.machine,
         state = WorkflowState.RUNNING,
-        phases = listOf("Buscar", "Auditar", "Resumir"),
-        currentPhase = "Auditar",
+        phases = listOf(
+            stringResource(R.string.demo_phase_find),
+            stringResource(R.string.demo_phase_audit),
+            stringResource(R.string.demo_phase_summarize),
+        ),
+        currentPhase = stringResource(R.string.demo_phase_audit),
         agentsTotal = 4,
         agentsDone = 2,
     )
     val demo = when (index) {
         0 -> Board(sessions, listOf(Ask(mac.id, "a", "permission", "swift test",
-            listOf(Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")))))
+            listOf(Choice(stringResource(R.string.reject_action), "reject"),
+                Choice(stringResource(R.string.allow_once_action), "once")))))
         1, 4 -> {
             val field = Question("env", stringResource(R.string.demo_environment),
-                listOf(Choice("Local", "local", stringResource(R.string.demo_local)),
-                    Choice("Staging", "staging", stringResource(R.string.demo_staging))), custom = true)
+                listOf(Choice(stringResource(R.string.demo_choice_local), "local", stringResource(R.string.demo_local)),
+                    Choice(stringResource(R.string.demo_choice_staging), "staging", stringResource(R.string.demo_staging))),
+                custom = true)
             val fields = if (index == 1) listOf(field) else listOf(
                 field.copy(type = "multiselect", required = true),
                 Question("runs", stringResource(R.string.demo_runs), type = "integer", custom = true,
@@ -541,14 +588,14 @@ private fun Demo() {
             turns = mapOf(mac.id to Turn(start), child.id to Turn(start + 5_000), pc.id to Turn(start - 300_000, retrying = true)),
             warnings = mapOf(pc.id to Warning.LOOPING),
             loopDetails = mapOf(pc.id to LoopDetail("swift test", 3)),
-            machines = mapOf("aabbccddeeff" to MachineStatus("aabbccddeeff", "SV5", MachineReach.ONLINE, MachineSlots(4, 2))),
+            machines = mapOf("aabbccddeeff" to MachineStatus("aabbccddeeff", "build-pc", MachineReach.ONLINE, MachineSlots(4, 2))),
             workflows = listOf(demoWorkflow),
         )
         3 -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false, "result"))
         else -> Board(listOf(lead), result = ResultNotice(lead.id, stringResource(R.string.demo_lead_update), false, "lead_msg"))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Vista previa · Sin conexión", Modifier.weight(1f), color = Muted, fontSize = 14.sp)
+        Text(stringResource(R.string.demo_preview_offline), Modifier.weight(1f), color = Muted, fontSize = 14.sp)
         TextButton(onClick = { index = (index + 1) % 6 }) { Text(stringResource(R.string.next_question)) }
     }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {

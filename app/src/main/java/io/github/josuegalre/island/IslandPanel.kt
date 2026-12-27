@@ -31,7 +31,9 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -206,10 +208,18 @@ fun Context.openSession(link: Uri) {
     try {
         startActivity(intent)
     } catch (_: ActivityNotFoundException) {
-        val message = if (link.scheme == "https") "No se encontró un navegador para abrir el enlace."
-            else "Instalá OpenChamber para abrir la sesión."
+        val message = getString(if (link.scheme == "https") R.string.no_browser else R.string.install_openchamber)
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
+}
+
+@Composable
+private fun choiceLabel(ask: Ask, choice: Choice): String = when {
+    ask.kind == "permission" && choice.value == "reject" -> stringResource(R.string.reject_action)
+    ask.kind == "permission" && choice.value == "once" -> stringResource(R.string.allow_once_action)
+    ask.kind == "workflow-approval" && choice.value == "decline" -> stringResource(R.string.decline_action)
+    ask.kind == "workflow-approval" && choice.value == "approve" -> stringResource(R.string.approve_action)
+    else -> choice.label
 }
 
 @Composable
@@ -542,9 +552,10 @@ private fun NewsCard(news: NewsNotice, onOpen: (Uri) -> Unit, onDismiss: () -> U
     }
     Column(Modifier.fillMaxWidth().background(Color(0xFF1C1D1F), RoundedCornerShape(16.dp))
         .padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val context = LocalContext.current
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Image(painterResource(icon), null, Modifier.size(18.dp))
-            Text(news.title, Modifier.weight(1f), color = accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(news.resolvedTitle(context), Modifier.weight(1f), color = accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
                 Text(stringResource(R.string.dismiss_news), color = Muted, fontSize = 12.sp)
             }
@@ -595,11 +606,12 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
     var selectedTab by remember { mutableStateOf(SessionTab.ACTIVE) }
     var activePage by remember { mutableIntStateOf(0) }
     var recentPage by remember { mutableIntStateOf(0) }
+    val context = LocalContext.current
     val now = System.currentTimeMillis() + board.clockOffset
     val quietMinutes = quietMinutesLeft(quietUntil)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(board.summary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(board.summary(context), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (hub != null) Text(stringResource(if (hub.isRelayed) R.string.connected_relay else R.string.connected), color = Muted, fontSize = 13.sp)
         }
         TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
@@ -798,7 +810,7 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                                     }
                                                 }
                                                 if (request != null) {
-                                                    val askLabel = request.holdReason?.let { stringResource(it.labelRes) } ?: request.title
+                                                    val askLabel = request.holdReason?.let { stringResource(it.labelRes) } ?: stringResource(request.titleRes)
                                                     Text(askLabel, color = if (request.holdReason != null) Yellow else Orange, fontSize = 13.sp,
                                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 } else if (idle) {
@@ -1204,6 +1216,8 @@ internal fun IslandPanel(
     demoTestsFailed: Boolean = false,
     onReply: suspend (Session, Ask, Answers) -> Unit,
 ) {
+    val context = LocalContext.current
+    val resources = LocalResources.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val chromeDp = clearance.value + padding.value
     val listMaxHeight = panelMaxHeightDp(screenHeightDp, chromeDp, forForm = false).dp
@@ -1211,7 +1225,7 @@ internal fun IslandPanel(
     if (privateMode) {
         PanelBody(listMaxHeight, padding, Color.White) {
             Text(stringResource(R.string.private_mode), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Text(board.summary, color = Muted, fontSize = 15.sp)
+            Text(board.summary(context), color = Muted, fontSize = 15.sp)
             Text(stringResource(R.string.private_locked), color = Muted, fontSize = 14.sp)
         }
         return
@@ -1225,6 +1239,8 @@ internal fun IslandPanel(
     val queueUnknown = stringResource(R.string.queue_unknown)
     val wfApproved = stringResource(R.string.workflow_approved)
     val wfDeclined = stringResource(R.string.workflow_declined)
+    val allowedOnce = stringResource(R.string.allowed_once)
+    val permissionRejected = stringResource(R.string.permission_rejected)
     var page by remember { mutableStateOf(Page.SESSIONS) }
     // Keep one request pinned: an incoming event must never replace a button under a finger.
     var selected by remember { mutableStateOf(board.pending.firstOrNull()?.takeUnless { brief || recap?.requests?.contains(it.key) == true }) }
@@ -1292,12 +1308,12 @@ internal fun IslandPanel(
             } catch (e: Exception) {
                 failed = true
                 feedback = when {
-                    e is MachineUnheard -> e.explanation()
+                    e is MachineUnheard -> e.explanation(context)
                     page == Page.QUEUE -> if (e is TurnChanged || e is Incomplete) queueChanged else queueUnknown
                     page == Page.PROMPT -> if (e is TurnChanged || e is Incomplete) promptChanged else promptUnknown
                     e is TurnChanged -> turnChanged
                     stop != null -> stopUnknown
-                    else -> e.explanation()
+                    else -> e.explanation(context)
                 }
             } finally {
                 sending = false
@@ -1308,9 +1324,9 @@ internal fun IslandPanel(
         onReply(session, ask, ask.pick(choice.value))
         when {
             ask.kind == "workflow-approval" -> if (choice.value == "approve") wfApproved else wfDeclined
-            ask.kind == "form" -> "Respuesta: ${choice.label}"
-            choice.value == "once" -> "Permitido una vez"
-            else -> "Permiso rechazado"
+            ask.kind == "form" -> resources.getString(R.string.answer_feedback, choice.label)
+            choice.value == "once" -> allowedOnce
+            else -> permissionRejected
         }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Orange, onPrimary = Color.Black)) {
@@ -1333,8 +1349,9 @@ internal fun IslandPanel(
                         Text(board.problem, color = Red)
                         Action(stringResource(R.string.refresh), Modifier.fillMaxWidth(), onClick = onRefresh)
                     } else if (feedback != null || sending) {
-                        Crossfade(feedback, animationSpec = tween(150), label = "Respuesta") {
-                            Text(it ?: "Enviando…", color = if (failed) Red else Green, fontWeight = FontWeight.SemiBold)
+                        val sendingText = stringResource(R.string.sending)
+                        Crossfade(feedback, animationSpec = tween(150), label = "Feedback") {
+                            Text(it ?: sendingText, color = if (failed) Red else Green, fontWeight = FontWeight.SemiBold)
                         }
                         if (!sending) Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
                     } else if (page == Page.FOCUS) {
@@ -1378,7 +1395,7 @@ internal fun IslandPanel(
                             }
                         }
                     } else if (ask != null && (ask !in board.pending || session == null)) {
-                        Text("La solicitud ya no está disponible.", color = Muted)
+                        Text(stringResource(R.string.request_unavailable), color = Muted)
                         Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
                     } else if (session != null && (ask != null || result != null)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1390,7 +1407,7 @@ internal fun IslandPanel(
                             }
                             Image(painterResource(icon), null, Modifier.size(19.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(ask?.title ?: when {
+                            Text(ask?.let { stringResource(it.titleRes) } ?: when {
                                 result?.failed == true -> stringResource(R.string.failed)
                                 finished?.isUpdate == true -> stringResource(R.string.lead_update)
                                 else -> stringResource(R.string.completed)
@@ -1410,7 +1427,7 @@ internal fun IslandPanel(
                             Text(ask.context, color = Muted, fontSize = 13.sp)
                         }
                         val command = ask?.kind == "permission" && (ask.choices.isNotEmpty() || ask.holdReason != null)
-                        val message = if (ask != null) ask.description else {
+                        val message = if (ask != null) ask.description.ifBlank { stringResource(R.string.open_to_review) } else {
                             val notice = requireNotNull(result)
                             val text by produceState(notice.message, session) {
                                 value = hub?.resultText(session, notice) ?: notice.message
@@ -1425,10 +1442,10 @@ internal fun IslandPanel(
                         if (ask != null && ask.choices.isNotEmpty() && session.directory.isNotBlank() && !sessionUnheard) {
                             if (ask.kind == "permission" || ask.kind == "workflow-approval") {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Action(ask.choices.first().label, Modifier.weight(1f), reject = true) {
+                                    Action(choiceLabel(ask, ask.choices.first()), Modifier.weight(1f), reject = true) {
                                         answer(session, ask, ask.choices.first())
                                     }
-                                    Action(ask.choices.last().label, Modifier.weight(1.55f), accent = true) {
+                                    Action(choiceLabel(ask, ask.choices.last()), Modifier.weight(1.55f), accent = true) {
                                         answer(session, ask, ask.choices.last())
                                     }
                                 }

@@ -27,8 +27,8 @@ class ParityTest {
         val status = """{"complete":true,"sessions":{"ses_1":{"status":"busy","turnStartedAt":5000}},
             "pending":{"ses_1":{"permissions":[$permission],"forms":[],"pages":[]}}}"""
         val listing = """{"data":[{"id":"ses_1","title":"Build","location":{"directory":"$dir"}}],
-            "nodes":[{"id":"$nodeId","name":"SV5","reach":"unreachable","route":"relay","state":"stale"}]}"""
-        val nodesDetail = """{"nodes":[{"id":"$nodeId","name":"SV5","reach":"unreachable","lastSeenAt":"2026-12-26T10:00:00Z","error":"timeout"}]}"""
+            "nodes":[{"id":"$nodeId","name":"build-pc","reach":"unreachable","route":"relay","state":"stale"}]}"""
+        val nodesDetail = """{"nodes":[{"id":"$nodeId","name":"build-pc","reach":"unreachable","lastSeenAt":"2026-12-26T10:00:00Z","error":"timeout"}]}"""
 
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
@@ -43,7 +43,7 @@ class ParityTest {
             val hub = Hub(server.url("/"), "test")
             val board = hub.board(null, refreshQuestions = true)
             val machine = requireNotNull(board.machines[nodeId])
-            assertEquals("SV5", machine.name)
+            assertEquals("build-pc", machine.name)
             assertEquals(MachineReach.UNREACHABLE, machine.reach)
             assertTrue(machine.isUnheard)
             assertTrue(machine.isOutOfDate)
@@ -90,7 +90,7 @@ class ParityTest {
                     "/api/sessions/status" -> idle
                     "/api/openchamber/render/later" -> """{"pages":[]}"""
                     "/api/openchamber/workflows?directory=%2Fapp" -> """{"runs":[]}"""
-                    "/api/client-auth/connection/candidates" -> """{"label":"aurora.local","candidates":[]}"""
+                    "/api/client-auth/connection/candidates" -> """{"label":"workstation.local","candidates":[]}"""
                     "/api/session?limit=200" -> listing
                     "/api/session/ses_parent/message?order=desc&limit=2" -> """{"data":[{"type":"idle"}]}"""
                     else -> error("Unexpected request: ${request.path}")
@@ -210,7 +210,7 @@ class ParityTest {
                     return MockResponse().setBody(when (request.path) {
                         "/api/sessions/status" -> idle
                         "/api/openchamber/render/later" -> """{"pages":[]}"""
-                        "/api/client-auth/connection/candidates" -> """{"label":"aurora.local","candidates":[]}"""
+                        "/api/client-auth/connection/candidates" -> """{"label":"workstation.local","candidates":[]}"""
                         "/api/session?limit=200" -> """{"data":[$sessionRow]}"""
                         "/api/session/ses_1" -> """{"data":$sessionRow}"""
                         "/api/session/ses_1/message?order=desc&limit=2" -> """{"data":[{"type":"idle"}]}"""
@@ -271,9 +271,9 @@ class ParityTest {
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
-                    "/api/client-auth/connection/candidates" -> """{"label":"aurora.local","candidates":[]}"""
+                    "/api/client-auth/connection/candidates" -> """{"label":"workstation.local","candidates":[]}"""
                     "/api/openchamber/nodes" -> """{"nodes":[
-                        {"id":"$nodeOnline","name":"SV5","reach":"online"},
+                        {"id":"$nodeOnline","name":"build-pc","reach":"online"},
                         {"id":"$nodeOffline","name":"Lab","reach":"unreachable"}
                     ]}"""
                     "/api/quota/providers" -> {
@@ -288,20 +288,20 @@ class ParityTest {
             }
             val hub = Hub(server.url("/"), "test")
             val scopes = hub.quotaScopes()
-            assertEquals(listOf(QuotaScope("aurora", null), QuotaScope("SV5", "/nodes/$nodeOnline@settings")), scopes)
+            assertEquals(listOf(QuotaScope("workstation", null), QuotaScope("build-pc", "/nodes/$nodeOnline@settings")), scopes)
             assertEquals(listOf("openai"), hub.quotaProviders(scopes[0].directory))
             assertEquals(listOf("anthropic"), hub.quotaProviders(scopes[1].directory))
             val remoteQuota = hub.quota("anthropic", scopes[1].directory, scopes[1].machine)
             assertEquals("Claude", remoteQuota.provider)
-            assertEquals("SV5", remoteQuota.machine)
+            assertEquals("build-pc", remoteQuota.machine)
             assertEquals(80, remoteQuota.windows.single().remaining)
         }
 
         val w = listOf(Window("5h", 90, null, null))
         val dup = listOf(
-            Quota("Copilot", w, providerId = "github-copilot", machine = "aurora"),
-            Quota("Copilot Addon", w, providerId = "github-copilot-addon", machine = "aurora"),
-            Quota("Copilot Addon", w, providerId = "github-copilot-addon", machine = "SV5"),
+            Quota("Copilot", w, providerId = "github-copilot", machine = "workstation"),
+            Quota("Copilot Addon", w, providerId = "github-copilot-addon", machine = "workstation"),
+            Quota("Copilot Addon", w, providerId = "github-copilot-addon", machine = "build-pc"),
         )
         assertEquals(2, distinctQuotas(dup).size)
     }
@@ -331,7 +331,7 @@ class ParityTest {
     }
 
     @Test fun queuePromptRevalidatesRunningTurnAndBlocksStaleOrDuplicate() = runBlocking {
-        val session = Session("ses_1", "Build", "/app", "aurora")
+        val session = Session("ses_1", "Build", "/app", "workstation")
         val record = """{"data":{"id":"ses_1","title":"Build","location":{"directory":"/app"}}}"""
         val busy = """{"complete":true,"sessions":{"ses_1":{"status":"busy","turnStartedAt":5000}},"pending":{}}"""
         val idle = """{"complete":true,"sessions":{"ses_1":{"status":"idle"}},"pending":{}}"""
@@ -339,7 +339,7 @@ class ParityTest {
         MockWebServer().use { server ->
             val hub = Hub(server.url("/"), "test")
             server.enqueue(MockResponse().setBody(record))
-            server.enqueue(MockResponse().setBody("""{"label":"aurora.local"}"""))
+            server.enqueue(MockResponse().setBody("""{"label":"workstation.local"}"""))
             server.enqueue(MockResponse().setBody(busy))
             server.enqueue(MockResponse().setResponseCode(204))
 
@@ -382,12 +382,14 @@ class ParityTest {
         val modelFailover = parseEvent("""{"type":"openchamber:limit-failover","properties":{
             "kind":"model","sessionId":"ses_1","providerId":"openai","modelId":"gpt-5","toProviderId":"anthropic","toModelId":"claude-4"}}""")
         assertEquals(NewsKind.FAILOVER, modelFailover?.news?.kind)
-        assertEquals("Cambio de modelo", modelFailover?.news?.title)
+        assertEquals("Model switched", modelFailover?.news?.title)
+        assertEquals(R.string.news_model_failover, modelFailover?.news?.titleRes)
         assertEquals("gpt-5 → anthropic/claude-4", modelFailover?.news?.body)
 
         val accountFailover = parseEvent("""{"type":"openchamber:limit-failover","properties":{
             "kind":"account","sessionId":"ses_1","providerId":"openai","fromAccount":"A","toAccount":"B"}}""")
-        assertEquals("Cambio de cuenta", accountFailover?.news?.title)
+        assertEquals("Account switched", accountFailover?.news?.title)
+        assertEquals(R.string.news_account_failover, accountFailover?.news?.titleRes)
         assertEquals("openai · A → B", accountFailover?.news?.body)
 
         val wsFailover = progressEvent("""{"type":"event","payload":{"type":"openchamber:limit-failover","properties":{
@@ -449,16 +451,24 @@ class ParityTest {
 
         // Healthy machines merge origin + model + free slots; unheard/stale machines surface status before model.
         assertEquals(
-            "shoma · SV5 · GPT-6.3 · 34% · 2 libres",
-            compactRowMeta("shoma · SV5", null, "2 libres", "GPT-6.3 · 34%", highlightMachine = false),
+            "webapp · build-pc · GPT-6.3 · 2 free",
+            compactRowMeta("webapp · build-pc", null, "2 free", "GPT-6.3", highlightMachine = false),
         )
         assertEquals(
-            "shoma · SV5 · Programada · Sin conexión · hace 5 min · GPT-6.3 · 34%",
-            compactRowMeta("shoma · SV5", "Programada", "Sin conexión · hace 5 min", "GPT-6.3 · 34%", highlightMachine = true),
+            "webapp · build-pc · Scheduled · Unreachable · 5m ago · GPT-6.3",
+            compactRowMeta("webapp · build-pc", "Scheduled", "Unreachable · 5m ago", "GPT-6.3", highlightMachine = true),
         )
         assertEquals(
-            "shoma",
-            compactRowMeta("shoma", null, null, null, highlightMachine = false),
+            "webapp",
+            compactRowMeta("webapp", null, null, null, highlightMachine = false),
         )
+
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.fromTag(null))
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.fromTag(""))
+        assertEquals(AppLanguage.ENGLISH, AppLanguage.fromTag("en"))
+        assertEquals(AppLanguage.ENGLISH, AppLanguage.fromTag("en-US"))
+        assertEquals(AppLanguage.SPANISH, AppLanguage.fromTag("es"))
+        assertEquals(AppLanguage.SPANISH, AppLanguage.fromTag("es-419"))
+        assertEquals(AppLanguage.SYSTEM, AppLanguage.fromTag("fr"))
     }
 }

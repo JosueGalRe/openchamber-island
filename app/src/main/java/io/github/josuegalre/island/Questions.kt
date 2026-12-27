@@ -267,7 +267,7 @@ internal fun Ask.answer(answers: Answers): JsonObject {
     if (kind == "inline") {
         data.add("picks", entries)
         data.add("skipped", skipped)
-        if (skipped.size() > 0) lines.add("Sin responder: ${skipped.joinToString { it.asString.ifBlank { "acción" } }}")
+        if (skipped.size() > 0) lines.add("Skipped: ${skipped.joinToString { it.asString.ifBlank { "action" } }}")
         metadata.add("openchamberUiBlockAnswer", JsonObject().apply {
             addProperty("messageId", requireNotNull(messageId))
             addProperty("block", id.substringAfter(':'))
@@ -283,6 +283,6 @@ internal fun Ask.answer(answers: Answers): JsonObject {
     return JsonObject().apply {
         addProperty("resume", true)
         add("metadata", metadata)
-        addProperty("text", lines.joinToString("\n", "Respuestas del usuario:\n"))
+        addProperty("text", lines.joinToString("\n", "User answers:\n"))
     }
 }

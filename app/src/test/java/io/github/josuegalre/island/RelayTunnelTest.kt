@@ -110,7 +110,7 @@ class RelayTunnelTest {
         // Relay candidate discovery from /api/client-auth/connection/candidates.
         val jwk = RelayCrypto.jwk(hostPub)
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setBody("""{"label":"aurora","serverId":"srv_abc","candidates":[
+            server.enqueue(MockResponse().setBody("""{"label":"workstation","serverId":"srv_abc","candidates":[
                 {"type":"lan","url":"http://192.168.1.20:4097","priority":10},
                 {"type":"relay","relayUrl":"wss://relay.openchamber.dev/ws","serverId":"srv_abc","hostEncPubJwk":$jwk,"priority":30}
             ]}"""))
@@ -263,7 +263,7 @@ class RelayTunnelTest {
                 assertTrue(abortedStreams.isNotEmpty())
 
                 // 3. Encrypted inner WebSocket (/api/global/event/ws) with fragmented WS_TEXT.
-                val session = Session("ses_1", "Build", "/app", "aurora")
+                val session = Session("ses_1", "Build", "/app", "workstation")
                 val live = withTimeout(5_000) {
                     hub.tools(listOf(session)).first { it["ses_1"]?.name == "bash" }
                 }

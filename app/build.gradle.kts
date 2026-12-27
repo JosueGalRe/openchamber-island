@@ -9,8 +9,8 @@ android {
     defaultConfig {
         minSdk = 30
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.6.1"
+        versionCode = 15
+        versionName = "0.7.0"
     }
     val keys = file("${System.getProperty("user.home")}/.android/openchamber-island")
     val releaseKey = if (keys.resolve("release.p12").isFile) signingConfigs.create("island") {
@@ -33,6 +33,11 @@ android {
         aidl = true
         compose = true
         buildConfig = true
+    }
+    bundle {
+        language {
+            enableSplit = false
+        }
     }
     sourceSets["main"].apply {
         aidl.directories.add("../vendor/essentials/aidl")

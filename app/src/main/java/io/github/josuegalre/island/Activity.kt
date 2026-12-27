@@ -1,5 +1,6 @@
 package io.github.josuegalre.island
 
+import android.content.Context
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 
@@ -90,11 +91,17 @@ data class Ask(
     val choices get() = if (kind == "permission" || kind == "workflow-approval") permissions else fields.singleOrNull()
         ?.takeIf { kind == "form" && it.type == "string" && it.options.size in 2..5 }?.options.orEmpty()
     val allowCustom get() = fields.singleOrNull()?.custom == true
+    val titleRes: Int get() = when (kind) {
+        "permission" -> R.string.ask_permission
+        "workflow-approval" -> R.string.ask_workflow_approval
+        "form" -> R.string.ask_question
+        else -> if (fields.isNotEmpty()) R.string.ask_question else R.string.ask_review
+    }
     val title get() = when (kind) {
-        "permission" -> "Permiso"
-        "workflow-approval" -> "Aprobar workflow"
-        "form" -> "Pregunta"
-        else -> if (fields.isNotEmpty()) "Pregunta" else "Revisar en OpenChamber"
+        "permission" -> "Permission"
+        "workflow-approval" -> "Approve workflow"
+        "form" -> "Question"
+        else -> if (fields.isNotEmpty()) "Question" else "Review in OpenChamber"
     }
 
     fun pick(value: String): Answers {
@@ -105,7 +112,7 @@ data class Ask(
 }
 
 private fun reviewAsk(session: String, id: String, kind: String, data: JsonObject,
-                      description: String = "Abrí la sesión para revisar la solicitud.",
+                      description: String = "",
                       holdReason: SafetyHold? = null) =
     Ask(session, id, kind, description, emptyList(), source = data, holdReason = holdReason)
 
@@ -114,7 +121,7 @@ internal val workflowPage = Regex("workflow:(?:panel:)?([a-zA-Z0-9_-]{1,160}):([
 private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
     val id = data.text("id")?.takeIf { identifier.matches(it) || kind == "page" && workflowPage.matches(it) } ?: return null
     if (data.text("sessionID") != session) return null
-    fun review(description: String = "Abrí la sesión para revisar la solicitud.", holdReason: SafetyHold? = null) =
+    fun review(description: String = "", holdReason: SafetyHold? = null) =
         reviewAsk(session, id, kind, data, description, holdReason)
     if (kind == "permission") {
         val hold = SafetyHold.parseMessage(data.text("message"))
@@ -135,7 +142,7 @@ private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
             (command != null && command != resource) ||
             resource.length > 140 || unsafe.containsMatchIn(resource)) return review()
         return Ask(session, id, kind, resource, listOf(
-            Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")
+            Choice("Reject", "reject"), Choice("Allow once", "once")
         ), source = data)
     }
     if (kind == "form") {
@@ -207,7 +214,11 @@ data class NewsNotice(
     val url: String? = null,
     val directory: String? = null,
     val failed: Boolean = false,
-)
+    val titleRes: Int? = null,
+) {
+    fun resolvedTitle(context: Context): String =
+        titleRes?.let(context::getString) ?: title.ifBlank { context.getString(R.string.news_pull_request) }
+}
 
 data class PermissionHoldEvent(val sessionId: String, val permissionId: String, val reason: SafetyHold)
 
@@ -252,9 +263,10 @@ internal fun parseFailoverNotice(properties: JsonObject): NewsNotice? {
         NewsNotice(
             id = "failover:model:$sessionId:$toModel",
             kind = NewsKind.FAILOVER,
-            title = "Cambio de modelo",
+            title = "Model switched",
             body = "$fromModel → $target",
             sessionId = sessionId,
+            titleRes = R.string.news_model_failover,
         )
     } else {
         val toAccount = properties.text("toAccount") ?: return null
@@ -263,9 +275,10 @@ internal fun parseFailoverNotice(properties: JsonObject): NewsNotice? {
         NewsNotice(
             id = "failover:account:$sessionId:$toAccount",
             kind = NewsKind.FAILOVER,
-            title = "Cambio de cuenta",
+            title = "Account switched",
             body = body,
             sessionId = sessionId,
+            titleRes = R.string.news_account_failover,
         )
     }
 }
@@ -282,20 +295,22 @@ internal fun parseWorkflowNews(run: WorkflowRun): NewsNotice? = when (run.state)
     WorkflowState.COMPLETED -> NewsNotice(
         id = "workflow:done:${run.id}",
         kind = NewsKind.WORKFLOW_DONE,
-        title = "Workflow finalizado",
+        title = "Workflow completed",
         body = run.resultPreview?.take(220) ?: run.name,
         sessionId = run.sessionKey,
         directory = run.directory.takeIf(String::isNotBlank),
         failed = false,
+        titleRes = R.string.news_workflow_done,
     )
     WorkflowState.FAILED -> NewsNotice(
         id = "workflow:fail:${run.id}",
         kind = NewsKind.WORKFLOW_FAILED,
-        title = "Falló el workflow",
+        title = "Workflow failed",
         body = run.error?.take(220) ?: run.name,
         sessionId = run.sessionKey,
         directory = run.directory.takeIf(String::isNotBlank),
         failed = true,
+        titleRes = R.string.news_workflow_failed,
     )
     else -> null
 }
@@ -329,10 +344,11 @@ fun parseEvent(data: String): Update? {
                 Update(news = NewsNotice(
                     id = "scheduled:error:$taskId:${props.number("ranAt") ?: 0}",
                     kind = NewsKind.SCHEDULED,
-                    title = "Falló una tarea programada",
+                    title = "Scheduled task failed",
                     body = taskId,
                     sessionId = sessionId,
                     failed = true,
+                    titleRes = R.string.news_scheduled_failed,
                 ))
             } else Update()
         }
@@ -343,7 +359,8 @@ fun parseEvent(data: String): Update? {
             if (kind == "question") return Update(questionsChanged = true,
                 workflowDirectory = info.text("directory")?.takeIf { info.text("workflowRunId") != null })
             if (kind == "pull-request") {
-                val title = info.text("title") ?: "Pull request"
+                val rawTitle = info.text("title")
+                val title = rawTitle ?: "Pull request"
                 val body = info.text("body").orEmpty()
                 val tag = info.text("tag") ?: "pr:$title:$body"
                 val url = info.text("itemUrl")?.takeIf { it.startsWith("https://") }
@@ -357,6 +374,7 @@ fun parseEvent(data: String): Update? {
                     url = url,
                     directory = info.text("directory"),
                     failed = failed,
+                    titleRes = if (rawTitle == null) R.string.news_pull_request else null,
                 ))
             }
             val id = info.text("sessionId")?.takeIf(identifier::matches) ?: return Update()
@@ -401,17 +419,32 @@ data class Board(
     }
     val summary get() = when {
         problem != null -> problem
-        pending.isNotEmpty() -> "${pending.size} por responder"
+        pending.isNotEmpty() -> "${pending.size} waiting for reply"
         result != null -> when {
-            result.failed -> "Error"
-            latest?.isUpdate == true -> "Actualización"
-            else -> "Listo"
+            result.failed -> "Failed"
+            latest?.isUpdate == true -> "Update"
+            else -> "Done"
         }
-        active.isEmpty() && workflows.isNotEmpty() -> if (workflows.size == 1) "1 workflow activo" else "${workflows.size} workflows activos"
+        active.isEmpty() && workflows.isNotEmpty() -> if (workflows.size == 1) "1 active workflow" else "${workflows.size} active workflows"
         active.isEmpty() && news != null -> news.title
-        active.isEmpty() -> "Sin sesiones activas"
-        active.size == 1 -> "1 sesión activa"
-        else -> "${active.size} sesiones activas"
+        active.isEmpty() -> "No active sessions"
+        active.size == 1 -> "1 active session"
+        else -> "${active.size} active sessions"
+    }
+
+    fun summary(context: Context): String = when {
+        problem != null -> problem
+        pending.isNotEmpty() -> context.resources.getQuantityString(R.plurals.pending_count, pending.size, pending.size)
+        result != null -> context.getString(when {
+            result.failed -> R.string.failed
+            latest?.isUpdate == true -> R.string.lead_update_short
+            else -> R.string.completed
+        })
+        active.isEmpty() && workflows.isNotEmpty() ->
+            context.resources.getQuantityString(R.plurals.active_workflows, workflows.size, workflows.size)
+        active.isEmpty() && news != null -> news.resolvedTitle(context)
+        active.isEmpty() -> context.getString(R.string.no_active_sessions)
+        else -> context.resources.getQuantityString(R.plurals.active_sessions, active.size, active.size)
     }
 
     fun machineStatus(session: Session): MachineStatus? = session.nodeId?.let { machines[it] }

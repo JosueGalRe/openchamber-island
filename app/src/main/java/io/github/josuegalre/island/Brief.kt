@@ -60,7 +60,7 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
                     Text(session.title, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(session.origin, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text(ask.title, color = Orange, fontSize = 13.sp)
+                Text(stringResource(ask.titleRes), color = Orange, fontSize = 13.sp)
                 if (!session.standalone && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
             }
         }

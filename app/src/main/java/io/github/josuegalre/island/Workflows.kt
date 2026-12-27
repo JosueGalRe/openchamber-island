@@ -46,7 +46,7 @@ data class WorkflowRun(
             id = id,
             kind = "workflow-approval",
             description = name,
-            permissions = listOf(Choice("Rechazar", "decline"), Choice("Aprobar", "approve")),
+            permissions = listOf(Choice("Decline", "decline"), Choice("Approve", "approve")),
             source = source,
             context = context,
         )

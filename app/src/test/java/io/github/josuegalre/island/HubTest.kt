@@ -46,11 +46,11 @@ class HubTest {
     }
 
     @Test fun lineNamesTheLeadProjectAndHidesItWhenDisconnected() {
-        val local = Session("ses_2", "Login", "C:\\src\\web\\", "aurora")
+        val local = Session("ses_2", "Login", "C:\\src\\web\\", "workstation")
         val board = Board(listOf(local, session), result = ResultNotice(session.id, "OK", false))
         assertEquals("app ui", board.lineEnd)
         assertEquals("web", board.copy(pending = listOf(parse(status).pending.first().copy(session = local.id))).lineEnd)
-        assertEquals("aurora", Board(listOf(local.copy(directory = "/"))).lineEnd)
+        assertEquals("workstation", Board(listOf(local.copy(directory = "/"))).lineEnd)
         assertEquals("OpenChamber", board.copy(problem = "Offline").lineEnd)
     }
 
@@ -463,7 +463,7 @@ class HubTest {
                 }
             }
             val board = Hub(server.url("/"), "test").board(null, refreshQuestions = true)
-            assertEquals("Sin sesiones activas", board.summary)
+            assertEquals("No active sessions", board.summary)
             assertTrue(board.pending.isEmpty())
             assertTrue(board.active.isEmpty())
             assertTrue(board.turns.isEmpty())
@@ -1195,11 +1195,11 @@ class HubTest {
                 assertEquals("/api/notifications/stream", server.next().path)
                 if (attempt == 0) {
                     server.serve(status, detail, nodes, """{"data":{"id":"ses_2","directory":"/app"}}""",
-                        """{"label":"aurora.local"}""", """{"data":[]}""")
+                        """{"label":"workstation.local"}""", """{"data":[]}""")
                     val board = hub.board(null)
                     assertEquals(2, board.active.size)
                     assertEquals(session, board.sessions.first())
-                    assertEquals("aurora", board.sessions.last().machine)
+                    assertEquals("workstation", board.sessions.last().machine)
                     repeat(4) { server.next() }
                     assertEquals("/api/client-auth/connection/candidates", server.next().path)
                     assertEquals("/api/session/ses_1/message?order=desc&limit=50", server.next().path)
@@ -1267,11 +1267,11 @@ class HubTest {
             assertEquals(existing, savedNotice)
             assertEquals(listOf(existing), savedHistory)
             assertEquals(existing, kept.result)
-            assertEquals("Listo", kept.summary)
+            assertEquals("Done", kept.summary)
 
             // 2. User prompt turns the lead's reply into a blue lead update in result and Recent.
             turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m2"},{"type":"user","id":"u1"}]}"""
-            val reply = ResultNotice("ses_1", "Dos ramas integradas.", false, "m2")
+            val reply = ResultNotice("ses_1", "Two branches merged.", false, "m2")
             val updated = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(reply)) { n, h, fresh ->
                 savedNotice = n; savedHistory = h; notified = fresh
             }
@@ -1280,7 +1280,7 @@ class HubTest {
             assertEquals(listOf(reply, existing), savedHistory)
             assertEquals(reply, updated.result)
             assertTrue(updated.latest!!.isUpdate)
-            assertEquals("Actualización", updated.summary)
+            assertEquals("Update", updated.summary)
             assertTrue(updated.recent.first().isUpdate)
 
             // Cached by (session, messageId): a follow-up snapshot does not re-read message history.
@@ -1292,7 +1292,7 @@ class HubTest {
             // 3. A subsequent autonomous wake clears the lead's prior update and stays silent.
             turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m3"},
                 {"type":"synthetic","metadata":{"source":"openchamber-session"}},{"type":"idle"},{"type":"user","id":"u1"}]}"""
-            val auto2 = ResultNotice("ses_1", "Subagente terminó.", false, "m3")
+            val auto2 = ResultNotice("ses_1", "Subagent finished.", false, "m3")
             val silent = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(auto2)) { n, h, fresh ->
                 savedNotice = n; savedHistory = h; notified = fresh
             }
@@ -1303,7 +1303,7 @@ class HubTest {
             assertEquals(listOf("ses_other"), silent.recent.map { it.session.id })
 
             // 4. An autonomous failure still announces as an error without inspecting message history.
-            val failure = ResultNotice("ses_1", "Cuota agotada", true, "m4")
+            val failure = ResultNotice("ses_1", "Quota exceeded", true, "m4")
             val beforeFail = server.requestCount
             val failed = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(failure)) { n, h, fresh ->
                 savedNotice = n; savedHistory = h; notified = fresh
@@ -1311,20 +1311,20 @@ class HubTest {
             assertTrue(notified)
             assertEquals(failure, failed.result)
             assertFalse(failed.latest!!.isUpdate)
-            assertEquals("Error", failed.summary)
+            assertEquals("Failed", failed.summary)
             val failPaths = List(server.requestCount - beforeFail) { server.next().path }
             assertFalse(failPaths.any { it!!.contains("/message?order=desc&limit=50") })
 
             // 5. Removing the lead mark turns it back into an ordinary session.
             leadMeta = """{"openchamber":{}}"""
-            val ordinary = ResultNotice("ses_1", "Terminé", false, "m5")
+            val ordinary = ResultNotice("ses_1", "Finished", false, "m5")
             val done = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(ordinary)) { n, h, fresh ->
                 savedNotice = n; savedHistory = h; notified = fresh
             }
             assertTrue(notified)
             assertFalse(done.sessions.single { it.id == "ses_1" }.isLead)
             assertFalse(done.latest!!.isUpdate)
-            assertEquals("Listo", done.summary)
+            assertEquals("Done", done.summary)
         }
     }
 

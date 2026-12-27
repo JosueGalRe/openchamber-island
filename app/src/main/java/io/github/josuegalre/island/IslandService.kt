@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.os.PowerManager
 import android.os.RemoteException
 import android.os.SystemClock
@@ -17,7 +18,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
@@ -64,11 +68,13 @@ class IslandService : ComposeIslandProviderService() {
         privateMode = connection.privateMode
         quietUntil = connection.quietUntil
         notifications = connection.notifications
+        language = AppLanguage.read(this)
         scheduleQuietExpiry()
         if (key == "hub" || key == null) {
             stopWatching()
             reconcile()
-        } else if (key == "focus" || key == "private" || key == "quietUntil" || key.startsWith("notify_")) {
+        } else if (key == "focus" || key == "private" || key == "quietUntil" || key == "language" || key.startsWith("notify_")) {
+            if (key == "language") localeRevision++
             if (!notifications.news || isQuiet) clearNews()
             publish()
         }
@@ -87,31 +93,34 @@ class IslandService : ComposeIslandProviderService() {
     private var quietUntil by mutableLongStateOf(0L)
     private var notifications by mutableStateOf(NotificationPrefs())
     private var activeNews by mutableStateOf<NewsNotice?>(null)
+    private var language by mutableStateOf(AppLanguage.SYSTEM)
+    private var localeRevision by mutableIntStateOf(0)
     private val isQuiet get() = quietUntil > System.currentTimeMillis()
     private val visible by derivedStateOf { board.copy(news = activeNews.takeIf { notifications.news && !isQuiet }).focused(focus) }
     private val visibleRecap by derivedStateOf { recap?.current(visible, focus) }
     private val showRecap get() = announcing && !isQuiet && notifications.results && !visibleRecap?.completed.isNullOrEmpty()
     private val observed = mutableMapOf<String, Long>()
-    private val briefSummary get() = when {
-        visible.problem != null || visible.pending.isNotEmpty() -> visible.summary
-        privateMode -> getString(R.string.private_mode)
-        showRecap -> recapLabel()
-        visible.pinned != null -> getString(R.string.pinned_name, visible.pinned?.title)
-        visible.lead == null && isQuiet -> getString(R.string.quiet_active, quietMinutesLeft(quietUntil))
-        visible.lead == null && visible.workflows.isNotEmpty() -> visible.summary
-        visible.lead == null && visible.recent.isNotEmpty() -> getString(R.string.recent_count, visible.recent.size)
-        focus != null -> getString(R.string.focus_summary, visible.summary)
-        visible.lead == null -> getString(R.string.connected_idle)
-        else -> visible.summary
+    private fun uiContext(): Context = localized(language)
+    private fun briefSummary(ctx: Context): String = when {
+        visible.problem != null || visible.pending.isNotEmpty() -> visible.summary(ctx)
+        privateMode -> ctx.getString(R.string.private_mode)
+        showRecap -> recapLabel(ctx)
+        visible.pinned != null -> ctx.getString(R.string.pinned_name, visible.pinned?.title)
+        visible.lead == null && isQuiet -> ctx.getString(R.string.quiet_active, quietMinutesLeft(quietUntil))
+        visible.lead == null && visible.workflows.isNotEmpty() -> visible.summary(ctx)
+        visible.lead == null && visible.recent.isNotEmpty() -> ctx.getString(R.string.recent_count, visible.recent.size)
+        focus != null -> ctx.getString(R.string.focus_summary, visible.summary(ctx))
+        visible.lead == null -> ctx.getString(R.string.connected_idle)
+        else -> visible.summary(ctx)
     }
 
-    private fun recapLabel(): String {
+    private fun recapLabel(ctx: Context): String {
         val items = visibleRecap?.completed.orEmpty()
         val updates = items.count { it.isUpdate }
         return when {
-            items.isEmpty() || updates == 0 -> getString(R.string.completed_count, items.size)
-            updates == items.size -> getString(R.string.updates_count, items.size)
-            else -> getString(R.string.recap_mixed_count, items.size)
+            items.isEmpty() || updates == 0 -> ctx.getString(R.string.completed_count, items.size)
+            updates == items.size -> ctx.getString(R.string.updates_count, items.size)
+            else -> ctx.getString(R.string.recap_mixed_count, items.size)
         }
     }
 
@@ -157,6 +166,7 @@ class IslandService : ComposeIslandProviderService() {
         privateMode = connection.privateMode
         quietUntil = connection.quietUntil
         notifications = connection.notifications
+        language = AppLanguage.read(this)
         scheduleQuietExpiry()
         ContextCompat.registerReceiver(this, screen, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -164,6 +174,13 @@ class IslandService : ComposeIslandProviderService() {
             addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
         connection.preferences.registerOnSharedPreferenceChangeListener(settings)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        language = AppLanguage.read(this)
+        localeRevision++
+        publish()
     }
 
     override fun onAttached(host: IslandHostHandle, info: HostInfo) {
@@ -220,11 +237,11 @@ class IslandService : ComposeIslandProviderService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                board = Board(problem = "Volvé a conectar el hub.")
+                board = Board(problem = uiContext().getString(R.string.reconnect_hub))
                 publish()
                 return@launch
             }
-            board = Board(problem = getString(R.string.connecting))
+            board = Board(problem = uiContext().getString(R.string.connecting))
             publish()
             monitor(routes)
         }
@@ -263,10 +280,10 @@ class IslandService : ComposeIslandProviderService() {
         }
         suspend fun stream(online: Boolean) {
             if (!online) {
-                disconnected(getString(R.string.hub_offline))
+                disconnected(uiContext().getString(R.string.hub_offline))
                 return
             }
-            if (hub != null) disconnected(getString(R.string.connecting))
+            if (hub != null) disconnected(uiContext().getString(R.string.connecting))
             var retry = 2_000L
             while (isActive) {
                 val started = SystemClock.elapsedRealtime()
@@ -290,7 +307,7 @@ class IslandService : ComposeIslandProviderService() {
                     throw e
                 } catch (e: Exception) {
                     client?.close()
-                    disconnected(e.explanation())
+                    disconnected(e.explanation(uiContext()))
                     if (e is HttpFailure && e.code in listOf(401, 403)) return
                     if (e is RelayError.Closed && e.isDuplicateClient) {
                         delay(600_000L)
@@ -401,7 +418,7 @@ class IslandService : ComposeIslandProviderService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                board = board.copy(problem = e.explanation())
+                board = board.copy(problem = e.explanation(uiContext()))
                 if (retries < 3 && (e !is HttpFailure || e.code !in listOf(401, 403))) {
                     val attempt = ++retries
                     launch {
@@ -501,6 +518,7 @@ class IslandService : ComposeIslandProviderService() {
     private fun publish() {
         val board = visible
         if (hub == null && board.problem == null || !unlocked()) return
+        val ctx = uiContext()
         val quiet = isQuiet
         val ask = board.pending.firstOrNull()
         val result = board.result?.takeIf { !quiet && (if (it.failed) notifications.errors else notifications.results) }
@@ -509,13 +527,13 @@ class IslandService : ComposeIslandProviderService() {
         val warning = board.warnings.entries.firstOrNull()?.takeIf { !quiet && notifications.warnings }
         val failed = board.problem != null || (ask == null && result?.failed == true)
         val line = when {
-            failed -> getString(R.string.failed)
-            ask != null -> ask.title
-            result != null -> getString(if (board.latest?.isUpdate == true) R.string.lead_update_short else R.string.completed)
-            summary -> recapLabel()
-            news != null -> news.title
-            warning != null -> getString(warning.value.label)
-            else -> board.summary
+            failed -> ctx.getString(R.string.failed)
+            ask != null -> ctx.getString(ask.titleRes)
+            result != null -> ctx.getString(if (board.latest?.isUpdate == true) R.string.lead_update_short else R.string.completed)
+            summary -> recapLabel(ctx)
+            news != null -> news.resolvedTitle(ctx)
+            warning != null -> ctx.getString(warning.value.label)
+            else -> board.summary(ctx)
         }
         val count = when {
             board.problem != null || (ask == null && (result != null || news != null)) || summary -> null
@@ -534,9 +552,9 @@ class IslandService : ComposeIslandProviderService() {
             compactVisible = compactVisible,
             compact = listOf(IslandCellPayload("activity", "status", count, IslandTone.NONE)),
             line = IslandLinePayload(line, when {
-                privateMode || summary -> getString(R.string.brief_title)
+                privateMode || summary -> ctx.getString(R.string.brief_title)
                 news != null && ask == null && result == null && board.problem == null ->
-                    news.body.ifBlank { getString(R.string.brief_title) }.take(80)
+                    news.body.ifBlank { ctx.getString(R.string.brief_title) }.take(80)
                 warning != null && ask == null && result == null && board.problem == null ->
                     board.sessions.find { it.id == warning.key }?.project?.take(80) ?: board.lineEnd
                 else -> board.lineEnd
@@ -544,7 +562,7 @@ class IslandService : ComposeIslandProviderService() {
             expanded = IslandExpandedPayload(240, scrollable = true),
         )
         val icon = board.statusIcon(notifications, quiet)
-        val brief = BriefCardPayload("overview", getString(R.string.brief_short_title), briefSummary, "status",
+        val brief = BriefCardPayload("overview", ctx.getString(R.string.brief_short_title), briefSummary(ctx), "status",
             IslandTone.NONE, pageHeightDp = 240, drawsContent = true)
         val payload = IslandPayload(items = listOf(item), briefCards = listOf(brief))
         val key = ask?.key
@@ -567,107 +585,118 @@ class IslandService : ComposeIslandProviderService() {
     override fun ExpandedContent(itemKey: String) {
         val info = hostInfoState.value ?: return
         if (hub == null && board.problem == null) return
-        if (IslandSurfaceKey.isCard(itemKey)) {
-            BriefCard(visible.statusIcon(notifications, isQuiet), briefSummary,
-                IslandSurfaceKey.cardShape(itemKey) == IslandCardShape.SQUARE,
-                Modifier.fillMaxSize().islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } })
-            return
+        val baseContext = LocalContext.current
+        val baseConfig = LocalConfiguration.current
+        val localizedContext = remember(baseContext, baseConfig, language, localeRevision) {
+            baseContext.localized(language, baseConfig)
         }
-        val density = LocalDensity.current
-        LaunchedEffect(Unit) { refresh() }
-        val clearance = with(density) { info.cameraClearancePx.toDp() }
-        val padding = with(density) { (info.outsetPx + info.expandedPaddingPx).toDp().coerceAtLeast(16.dp) }
-        val radius = with(density) { info.cornerPx.toDp() }
-        Box(Modifier.fillMaxWidth().wrapContentHeight(align = Alignment.Top, unbounded = true)
-            .onSizeChanged { size -> send { it.resize(itemKey, size.height) } }
-            .islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } }
-            .clip(RoundedCornerShape(radius))
-            .padding(top = clearance)) {
-            val current = hub
-            key(current, focus, privateMode) {
-                val brief = IslandSurfaceKey.isBrief(itemKey)
-                IslandPanel(
-                    board = visible,
-                    padding = padding,
-                    clearance = clearance,
-                    onRefresh = { refresh() },
-                    hub = current,
-                    brief = brief,
-                    privateMode = privateMode,
-                    focus = focus,
-                    onFocus = { connection.focus = it },
-                    quietUntil = quietUntil,
-                    onToggleQuiet = { connection.toggleQuiet() },
-                    onDismissNews = {
-                        clearNews()
-                        publish()
-                    },
-                    onTextInput = { active -> send { it.setTextInput(itemKey, active) } },
-                    onPrompt = { target, text ->
-                        send { it.keepAlive(itemKey) }
-                        try {
-                            requireNotNull(current).prompt(target, text) {
-                                hub === current && host != null && unlocked() && !privateMode &&
-                                    visible.problem == null && target in visible.recent &&
-                                    visible.active.none { it.id == target.session.id }
-                            }
-                        } finally {
-                            refresh()
-                        }
-                    },
-                    onQueue = { session, start, text ->
-                        send { it.keepAlive(itemKey) }
-                        try {
-                            requireNotNull(current).queue(session, start, text) {
-                                hub === current && unlocked() && host != null && !privateMode && board.problem == null &&
-                                    board.turns[session.id]?.startedAt == start
-                            }
-                        } finally {
-                            refresh()
-                        }
-                    },
-                    recap = visibleRecap,
-                    onDismissRecap = {
-                        recap = null
-                        announcing = false
-                        publish()
-                    },
-                    onProgress = ::onProgress,
-                    onLoopChange = ::onLoopChange,
-                    onPin = { session ->
-                        if (current != null && current === hub && unlocked()) {
-                            connection.pinned = session?.id
-                            board = board.copy(pinned = session)
+        CompositionLocalProvider(
+            LocalContext provides localizedContext,
+            LocalConfiguration provides localizedContext.resources.configuration,
+            LocalResources provides localizedContext.resources,
+        ) {
+            if (IslandSurfaceKey.isCard(itemKey)) {
+                BriefCard(visible.statusIcon(notifications, isQuiet), briefSummary(localizedContext),
+                    IslandSurfaceKey.cardShape(itemKey) == IslandCardShape.SQUARE,
+                    Modifier.fillMaxSize().islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } })
+                return@CompositionLocalProvider
+            }
+            val density = LocalDensity.current
+            LaunchedEffect(Unit) { refresh() }
+            val clearance = with(density) { info.cameraClearancePx.toDp() }
+            val padding = with(density) { (info.outsetPx + info.expandedPaddingPx).toDp().coerceAtLeast(16.dp) }
+            val radius = with(density) { info.cornerPx.toDp() }
+            Box(Modifier.fillMaxWidth().wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .onSizeChanged { size -> send { it.resize(itemKey, size.height) } }
+                .islandSnapshot { bitmap -> send { it.snapshot(itemKey, bitmap) } }
+                .clip(RoundedCornerShape(radius))
+                .padding(top = clearance)) {
+                val current = hub
+                key(current, focus, privateMode, language, localeRevision) {
+                    val brief = IslandSurfaceKey.isBrief(itemKey)
+                    IslandPanel(
+                        board = visible,
+                        padding = padding,
+                        clearance = clearance,
+                        onRefresh = { refresh() },
+                        hub = current,
+                        brief = brief,
+                        privateMode = privateMode,
+                        focus = focus,
+                        onFocus = { connection.focus = it },
+                        quietUntil = quietUntil,
+                        onToggleQuiet = { connection.toggleQuiet() },
+                        onDismissNews = {
+                            clearNews()
                             publish()
-                        }
-                    },
-                    onStop = { session, start ->
+                        },
+                        onTextInput = { active -> send { it.setTextInput(itemKey, active) } },
+                        onPrompt = { target, text ->
+                            send { it.keepAlive(itemKey) }
+                            try {
+                                requireNotNull(current).prompt(target, text) {
+                                    hub === current && host != null && unlocked() && !privateMode &&
+                                        visible.problem == null && target in visible.recent &&
+                                        visible.active.none { it.id == target.session.id }
+                                }
+                            } finally {
+                                refresh()
+                            }
+                        },
+                        onQueue = { session, start, text ->
+                            send { it.keepAlive(itemKey) }
+                            try {
+                                requireNotNull(current).queue(session, start, text) {
+                                    hub === current && unlocked() && host != null && !privateMode && board.problem == null &&
+                                        board.turns[session.id]?.startedAt == start
+                                }
+                            } finally {
+                                refresh()
+                            }
+                        },
+                        recap = visibleRecap,
+                        onDismissRecap = {
+                            recap = null
+                            announcing = false
+                            publish()
+                        },
+                        onProgress = ::onProgress,
+                        onLoopChange = ::onLoopChange,
+                        onPin = { session ->
+                            if (current != null && current === hub && unlocked()) {
+                                connection.pinned = session?.id
+                                board = board.copy(pinned = session)
+                                publish()
+                            }
+                        },
+                        onStop = { session, start ->
+                            send { it.keepAlive(itemKey) }
+                            try {
+                                requireNotNull(current).interrupt(session, start) {
+                                    hub === current && unlocked() && host != null && !privateMode && board.problem == null &&
+                                        board.turns[session.id]?.startedAt == start
+                                }
+                            } finally {
+                                refresh()
+                            }
+                        },
+                        onOpen = { link ->
+                            // Only Essentials can bring our activity to the foreground from a remote surface.
+                            MainActivity.pendingLink = link
+                            send { it.openApp(itemKey) }
+                            main.launch {
+                                delay(5_000)
+                                if (MainActivity.pendingLink == link) MainActivity.pendingLink = null
+                            }
+                        },
+                    ) { session, ask, value ->
+                        if (current == null || hub !== current || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()
                         send { it.keepAlive(itemKey) }
                         try {
-                            requireNotNull(current).interrupt(session, start) {
-                                hub === current && unlocked() && host != null && !privateMode && board.problem == null &&
-                                    board.turns[session.id]?.startedAt == start
-                            }
+                            current.reply(session, ask, value) { hub === current && unlocked() && host != null && !privateMode }
                         } finally {
                             refresh()
                         }
-                    },
-                    onOpen = { link ->
-                        // Only Essentials can bring our activity to the foreground from a remote surface.
-                        MainActivity.pendingLink = link
-                        send { it.openApp(itemKey) }
-                        main.launch {
-                            delay(5_000)
-                            if (MainActivity.pendingLink == link) MainActivity.pendingLink = null
-                        }
-                    },
-                ) { session, ask, value ->
-                    if (current == null || hub !== current || !unlocked() || board.problem != null || ask !in board.pending) throw Changed()
-                    send { it.keepAlive(itemKey) }
-                    try {
-                        current.reply(session, ask, value) { hub === current && unlocked() && host != null && !privateMode }
-                    } finally {
-                        refresh()
                     }
                 }
             }
