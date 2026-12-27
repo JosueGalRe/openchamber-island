@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.async
@@ -56,8 +57,8 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
             Row(Modifier.fillMaxWidth().clickable { onAsk(ask) }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
-                    Text(session.title, fontSize = 14.sp)
-                    Text(session.origin, color = Muted, fontSize = 13.sp)
+                    Text(session.title, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(session.origin, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Text(ask.title, color = Orange, fontSize = 13.sp)
                 if (!session.standalone && onPin != null) Pin(session, board.pinned?.id == session.id, onPin)
@@ -66,7 +67,7 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
         for (item in recap.completed) {
             Row(Modifier.fillMaxWidth().clickable { onOpen(item.id) }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(item.title, Modifier.weight(1f), fontSize = 14.sp)
+                Text(item.title, Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Outcome(item)
             }
         }

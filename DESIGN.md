@@ -28,11 +28,16 @@
    HTML or unsupported OpenUI pages, explain that a note alone answers the page.
    Leave the full page, secrets and unidentified requests to OpenChamber.
    Keep paragraph breaks in the result without revealing more than the preview.
-   In the list, align elapsed time to the right of the session title. Move
-   time, pin and stop below the details when space is tight. Stack
-   project and machine, model and measured context, then one line of live
-   activity. Pair a yellow warning triangle with the reason below that line
-   (5 min quiet, 10 min command, or a tool failing 3+ times in a row).
+   In the list, keep session titles on one ellipsized line with elapsed time
+   aligned to the right, and move time, pin and stop below the details when
+   space is tight. Merge project, machine, model name and healthy machine slots
+   onto one ellipsized secondary line (putting unreachable/stale machine status
+   ahead of the model in red or yellow), with the measured context percentage
+   pinned to the right in monospace beneath the elapsed time so it is never
+   truncated. Show a third line only for pending requests, warnings, retries or
+   an active tool—omit generic "En curso".
+   Pair a yellow warning triangle with the reason (5 min quiet, 10 min command,
+   or a tool failing 3+ times in a row).
    Sort active sessions with pending decisions, failures and warnings above
    healthy turns. Show remote machine status beside the machine name (free slots
    or unreachable/refused/needs-update in red) and hide or disable mutating
@@ -45,8 +50,12 @@
    for running sessions, opening a dedicated queue composer (`delivery: "queue"`).
    Keep Detener and Cancelar in the confirmation with project, machine and session.
    Keep that turn fixed until the user leaves. Never interrupt from a row tap.
-   Put Recientes below active sessions. Use the existing success, update and
-   failure symbols. Suppress owned child sessions (`operator-child`,
+   Separate active sessions and Recientes into segmented tabs (Activas /
+   Recientes) when both are non-empty, keeping a small orange indicator on
+   Activas if decisions are pending while viewing Recientes. Paginate long lists
+   in discrete full-width pages with 48dp Anterior / Siguiente controls below
+   the rows so rows are never sliced mid-line. Use the existing success, update
+   and failure symbols. Suppress owned child sessions (`operator-child`,
    `workflow-agent`, subagents) from result banners, Recientes and unlock recap.
    Show a lead's user-triggered replies in #7CC4FF with the
    speech bubble and Actualización de lead instead of green Listo, and keep its
@@ -73,11 +82,14 @@
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options
-   with descriptions. Cap the scroll area at 480dp for questions and 390dp
-   elsewhere. On overflow, center two icon-only chevrons vertically on the
-   right, each in a 48dp target with an 8dp gap. Keep both in place and
-   disable the unavailable direction. Essentials handles swipes itself and
-   only forwards taps. Never truncate an approval.
+   with descriptions. Cap the scroll area dynamically by screen height and host
+   chrome, up to 520dp for lists and detail views and up to 480dp for forms and
+   text input (floor 240dp). Paginated session lists fit within the cap without
+   side controls. When non-paginated content or large font scales still
+   overflow, center two icon-only chevrons vertically on the right, each in a
+   48dp target with an 8dp gap. Keep both in place and disable the unavailable
+   direction. Essentials handles swipes itself and only forwards taps. Never
+   truncate an approval.
    Brief owns the background and gestures. In its 64dp wide card,
    center a 32dp status icon beside the text with a 12dp gap and 16dp insets.
    In a square, move the icon above the text and allow two summary lines.

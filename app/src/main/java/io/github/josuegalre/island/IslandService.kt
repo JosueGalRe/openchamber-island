@@ -589,6 +589,7 @@ class IslandService : ComposeIslandProviderService() {
                 IslandPanel(
                     board = visible,
                     padding = padding,
+                    clearance = clearance,
                     onRefresh = { refresh() },
                     hub = current,
                     brief = brief,

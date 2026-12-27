@@ -422,4 +422,43 @@ class ParityTest {
         assertEquals(1, quietMinutesLeft(1001L, now = 1000L))
         assertEquals(30, quietMinutesLeft(1_800_000L, now = 0L))
     }
+
+    @Test fun compactLayoutHeightPaginationAndMetaFormatting() {
+        // Tall portrait phones reach 520dp for lists and 480dp for forms/keyboard views.
+        assertEquals(520, panelMaxHeightDp(screenHeightDp = 997, chromeDp = 64f, forForm = false))
+        assertEquals(480, panelMaxHeightDp(screenHeightDp = 997, chromeDp = 64f, forForm = true))
+        // Compact phones scale proportionally; landscape clamps at 240dp floor.
+        assertEquals(407, panelMaxHeightDp(screenHeightDp = 730, chromeDp = 60f, forForm = false))
+        assertEquals(348, panelMaxHeightDp(screenHeightDp = 730, chromeDp = 60f, forForm = true))
+        assertEquals(240, panelMaxHeightDp(screenHeightDp = 411, chromeDp = 40f, forForm = false))
+        assertEquals(520, panelMaxHeightDp(screenHeightDp = 0, chromeDp = 0f, forForm = false))
+        assertEquals(480, panelMaxHeightDp(screenHeightDp = 0, chromeDp = 0f, forForm = true))
+
+        // Without overflow, capacity skips pager overhead; with overflow, pager overhead is deducted.
+        assertEquals(5, pageCapacity(maxHeightDp = 520, overheadDp = 120, rowHeightDp = 68, pagerHeightDp = 58, totalItems = 5))
+        assertEquals(5, pageCapacity(maxHeightDp = 520, overheadDp = 120, rowHeightDp = 68, pagerHeightDp = 58, totalItems = 7))
+        assertEquals(1, pageCapacity(maxHeightDp = 240, overheadDp = 220, rowHeightDp = 80, pagerHeightDp = 58, totalItems = 4))
+
+        assertEquals(1, pageCount(0, 5))
+        assertEquals(1, pageCount(5, 5))
+        assertEquals(2, pageCount(6, 5))
+        assertEquals(listOf(1, 2, 3), pageSlice((1..7).toList(), page = -1, pageSize = 3))
+        assertEquals(listOf(4, 5, 6), pageSlice((1..7).toList(), page = 1, pageSize = 3))
+        assertEquals(listOf(7), pageSlice((1..7).toList(), page = 99, pageSize = 3))
+        assertTrue(pageSlice(emptyList<Int>(), page = 0, pageSize = 5).isEmpty())
+
+        // Healthy machines merge origin + model + free slots; unheard/stale machines surface status before model.
+        assertEquals(
+            "shoma · SV5 · GPT-6.3 · 34% · 2 libres",
+            compactRowMeta("shoma · SV5", null, "2 libres", "GPT-6.3 · 34%", highlightMachine = false),
+        )
+        assertEquals(
+            "shoma · SV5 · Programada · Sin conexión · hace 5 min · GPT-6.3 · 34%",
+            compactRowMeta("shoma · SV5", "Programada", "Sin conexión · hace 5 min", "GPT-6.3 · 34%", highlightMachine = true),
+        )
+        assertEquals(
+            "shoma",
+            compactRowMeta("shoma", null, null, null, highlightMachine = false),
+        )
+    }
 }

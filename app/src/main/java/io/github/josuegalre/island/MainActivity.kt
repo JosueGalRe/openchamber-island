@@ -558,7 +558,11 @@ private fun Demo() {
             var showRecap by remember { mutableStateOf(index == 2) }
             val done = Completion("done", stringResource(R.string.demo_done), "succeeded", start)
             val agent = Completion("checked", stringResource(R.string.demo_agent_done), "succeeded", start + 20_000, mac.directory)
-            IslandPanel(demo.copy(pinned = pin, models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))).focused(focus),
+            val demoRecent = listOf(
+                Finished(lead, ResultNotice(lead.id, stringResource(R.string.demo_lead_update), false, "demo_recent")),
+            )
+            IslandPanel(demo.copy(pinned = pin, recent = if (index == 2) demoRecent else emptyList(),
+                models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))).focused(focus),
                 demoAgents = listOf(ListedSession(agent.id, agent.title, mac.id, mac.directory, agent)),
                 focus = focus, onFocus = { focus = it }, onPrompt = { _, _ -> }, onQueue = { _, _, _ -> },
                 brief = index == 2, onPin = { pin = it }, onDismissRecap = { showRecap = false },
