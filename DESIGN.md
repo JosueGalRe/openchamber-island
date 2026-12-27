@@ -10,9 +10,9 @@
    the system font setting up to the available width and height.
    Tapping the whole card opens the shared session panel inside Brief.
 3. **Material.** Black host; white ink, #B7B7BD secondary, #1C1D1F inset, #242426
-   controls. #FFAE58 for requests, #71DEA2 success, #FFAAA5 failure, #FFDA70 for
-   an inactivity or command warning. Use symbols and labels with colour.
-   Use dark ink on the single warm action.
+   controls. #FFAE58 for requests, #71DEA2 success, #7CC4FF lead updates,
+   #FFAAA5 failure, #FFDA70 for an inactivity or command warning. Use symbols
+   and labels with colour. Use dark ink on the single warm action.
 4. **Type.** System sans, 17sp semibold titles, 15sp body and actions, 13sp context,
    14sp monospace commands. Let commands wrap. Keep the machine visible.
 5. **Components.** Setup, compact counter, line, session list, permission, question,
@@ -31,26 +31,45 @@
    In the list, align elapsed time to the right of the session title. Move
    time, pin and stop below the details when space is tight. Stack
    project and machine, model and measured context, then one line of live
-   activity. Pair a yellow warning triangle with the reason below that line.
-   Use OpenChamber's 24dp stop square (red outline, 20% fill) in a separate
-   48dp target named for the session. Keep Detener and Cancelar in the
-   confirmation with project, machine and session.
+   activity. Pair a yellow warning triangle with the reason below that line
+   (5 min quiet, 10 min command, or a tool failing 3+ times in a row).
+   Sort active sessions with pending decisions, failures and warnings above
+   healthy turns. Show remote machine status beside the machine name (free slots
+   or unreachable/refused/needs-update in red) and hide or disable mutating
+   actions when the hub cannot hear the machine.
+   Show OpenChamber safety-net hold reasons in yellow on held permissions and
+   route them to OpenChamber with no quick approval. Show awaiting-approval
+   workflows as decisions (Rechazar / Aprobar) and list running workflows below
+   active sessions with phase and agent progress.
+   Use a 48dp queue action beside the 24dp stop square (red outline, 20% fill)
+   for running sessions, opening a dedicated queue composer (`delivery: "queue"`).
+   Keep Detener and Cancelar in the confirmation with project, machine and session.
    Keep that turn fixed until the user leaves. Never interrupt from a row tap.
-   Put Recientes below active sessions. Use the existing success and failure
-   symbols. Opening a result pins it; its change count opens a scrollable list
-   of paths with additions and deletions. Keep navigation outside live labels.
+   Put Recientes below active sessions. Use the existing success, update and
+   failure symbols. Suppress owned child sessions (`operator-child`,
+   `workflow-agent`, subagents) from result banners, Recientes and unlock recap.
+   Show a lead's user-triggered replies in #7CC4FF with the
+   speech bubble and Actualización de lead instead of green Listo, and keep its
+   autonomous wakes quiet unless they fail or ask a question. Show short news
+   banners for limit failovers, workflow completions/failures, scheduled task
+   failures and linked pull requests. Opening a result
+   pins it; its change count opens a scrollable list of paths with additions and
+   deletions. Keep navigation outside live labels.
    On unlock, use a single inset summary with pending requests and completed
-   sessions. Let the user dismiss it. In Brief, keep a pinned session first
-   even when idle. Give the pin its own 48dp target and fill it when selected.
-   Show the connection state beneath the summary. Put Focus and Cuotas at
-   the top of Brief. Group limits by provider on a separate page with local
-   reset times. Keep decisions outside Focus filters and collapsed groups.
+   sessions, excluding autonomous lead wakes unless they failed. Let the user
+   dismiss it. In Brief, keep a pinned session first even when idle. Give the
+   pin its own 48dp target and fill it when selected.
+   Show the connection state beneath the summary. Put Focus (with 30-min silence
+   toggle) and Cuotas at the top of Brief. Group limits by machine and provider
+   on a separate page with local reset times. Keep decisions outside Focus
+   filters, 30-min silence and collapsed groups.
    Nest agents below their parent with a disclosure and a completed count.
-   In a result, open a separate editor for quick replies. Presets fill the
-   field; only Enviar submits. Hide details and actions in private mode.
-   In setup, show the active route beside the connection status. Edit the
-   optional Tailscale URL in a Material 3 dialog with the same outlined field,
-   HTTP warning and text actions as setup. Hide addresses in private mode.
+   In a result, open a separate editor for quick replies. Contextual preset
+   chips fill the field (omit presets on a non-failed lead update); only Enviar
+   submits. Hide details and actions in private mode.
+   In setup, show the active route (LAN, Tailscale or Relay) beside the
+   connection status, notification category switches, 30-min silence, and
+   Material 3 dialogs for Tailscale and Private Relay. Hide addresses in private mode.
 6. **Geometry.** Use host camera clearance, padding, outset and corner radius. Start
    around 240dp high; report natural height. Use 8–16dp gaps, 14dp command inset
    corners and pill controls. Use 16dp corners and start alignment for options

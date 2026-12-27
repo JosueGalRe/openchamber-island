@@ -20,9 +20,22 @@ internal fun JsonObject.sessionModel(): SessionModel? {
 internal data class CatalogModel(val name: String, val limit: Long?)
 
 internal data class Window(val label: String, val remaining: Int?, val value: String?, val resetAt: Long?)
-internal data class Quota(val provider: String, val windows: List<Window>)
+internal data class Quota(
+    val provider: String,
+    val windows: List<Window>,
+    val providerId: String = provider,
+    val machine: String? = null,
+    val directory: String? = null,
+)
+internal data class QuotaScope(val machine: String?, val directory: String?)
 
-internal fun JsonObject.quota(id: String): Quota {
+internal fun distinctQuotas(quotas: List<Quota>): List<Quota> = quotas.filter { quota ->
+    quota.providerId != "github-copilot-addon" || quotas.none {
+        it.providerId == "github-copilot" && it.machine == quota.machine && it.windows == quota.windows
+    }
+}
+
+internal fun JsonObject.quota(id: String, machine: String? = null, directory: String? = null): Quota {
     val usage = obj("usage")?.takeIf { get("ok")?.let { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean && it.asBoolean } == true }
     val windows = mutableListOf<Window>()
     fun read(group: JsonObject?, prefix: String = "") {
@@ -43,11 +56,21 @@ internal fun JsonObject.quota(id: String): Quota {
     for ((name, model) in usage?.obj("models")?.entrySet().orEmpty()) {
         if (model.isJsonObject) read(model.asJsonObject, "$name · ")
     }
-    return Quota(text("providerName") ?: id, windows)
+    return Quota(text("providerName") ?: id, windows, providerId = id, machine = machine, directory = directory)
 }
 
-internal data class Completion(val id: String, val title: String, val outcome: String, val at: Long,
-                               val directory: String = "")
+internal data class Completion(
+    val id: String,
+    val title: String,
+    val outcome: String,
+    val at: Long,
+    val directory: String = "",
+    val isLead: Boolean = false,
+    val isOwned: Boolean = false,
+) {
+    val isUpdate get() = isLead && outcome == "succeeded"
+}
+
 internal data class Recap(val completed: List<Completion>, val requests: Set<String>) {
     fun current(board: Board, focus: Focus? = null): Recap? {
         val remaining = board.pending.map { it.key }.intersect(requests)
@@ -59,6 +82,20 @@ internal data class Recap(val completed: List<Completion>, val requests: Set<Str
 internal fun JsonObject.directory() = obj("location")?.text("directory") ?: text("directory").orEmpty()
 internal fun JsonObject.archived() = obj("time")?.number("archived") != null
 internal fun JsonObject.workDone() = obj("metadata")?.obj("openchamber")?.obj("work")?.text("state") == "done"
+internal fun JsonObject.isOwnedKind() = obj("metadata")?.obj("openchamber")?.text("kind") in listOf("operator-child", "workflow-agent")
+internal fun JsonObject.isOwned() = text("parentID") != null || isOwnedKind()
+internal fun JsonObject.isScheduled() = obj("metadata")?.obj("openchamber")?.text("kind") == "scheduled"
+internal fun JsonObject.isLead() = !isOwned() &&
+    obj("metadata")?.obj("openchamber")?.obj("lead") != null
+
+// Matches OpenChamber's USER_SYNTHETIC_* markers plus lead handovers.
+internal fun isUserSynthetic(metadata: JsonObject?): Boolean {
+    if (metadata == null) return false
+    if (listOf("openchamberLeadAnswer", "openchamberUiBlockAnswer", "openchamberContext")
+        .any { metadata.get(it)?.let { value -> !value.isJsonNull } == true }) return true
+    return metadata.text("source") in setOf("openchamber-page-answer", "openchamber-lead-handover")
+}
+
 internal fun JsonObject.sessionTitle(listing: List<ListedSession>? = null): String {
     val id = text("id")
     text("title")?.takeUnless { it == id }?.let { return it }
@@ -86,12 +123,13 @@ internal fun listedSessions(page: JsonObject): List<ListedSession> =
         val title = session.sessionTitle()
         val directory = session.directory()
         val done = if (at != null && at > 0 && outcome != null && outcome in listOf("succeeded", "failed", "interrupted"))
-            Completion(id, title, outcome, at, directory) else null
+            Completion(id, title, outcome, at, directory, session.isLead(), session.isOwned()) else null
         ListedSession(id, title, session.parentId(), directory, done)
     }.orEmpty()
 
 internal fun completions(list: List<ListedSession>, since: Long, until: Long) =
-    list.mapNotNull { it.completed }.filter { it.at > since && it.at <= until }
+    list.mapNotNull { it.completed }
+        .filter { !it.isOwned && it.at > since && it.at <= until }
         .sortedByDescending { it.at }.distinctBy { it.id }
 
 internal fun Board.agents(list: List<ListedSession>): Map<String, List<ListedSession>> {
@@ -108,13 +146,16 @@ internal fun Board.agents(list: List<ListedSession>): Map<String, List<ListedSes
     }.groupBy { requireNotNull(it.parent) }
 }
 
-enum class Warning { QUIET, COMMAND }
+enum class Warning { QUIET, COMMAND, LOOPING }
+
+data class LoopDetail(val target: String, val failures: Int)
 
 internal const val QUIET_MS = 5 * 60_000L
 internal const val COMMAND_MS = 10 * 60_000L
 
-internal data class Progress(val last: Long, val command: Long?) {
+internal data class Progress(val last: Long, val command: Long?, val looping: LoopDetail? = null) {
     fun warning(now: Long) = when {
+        looping != null -> Warning.LOOPING
         command != null && now - command >= COMMAND_MS -> Warning.COMMAND
         now - last >= QUIET_MS -> Warning.QUIET
         else -> null
@@ -148,5 +189,5 @@ internal fun progress(message: JsonObject, turn: Turn, observed: Long): Progress
             if (ran >= start) command = minOf(command ?: ran, ran)
         }
     }
-    return Progress(last, command)
+    return Progress(last, command, repeatedFailure(finishedTools(message)))
 }

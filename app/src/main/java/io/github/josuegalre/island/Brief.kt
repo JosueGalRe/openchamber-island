@@ -16,6 +16,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -34,9 +36,10 @@ internal fun Pin(session: Session, pinned: Boolean, onPin: (Session?) -> Unit) {
 
 @Composable
 internal fun Outcome(item: Completion) {
-    val (label, color) = when (item.outcome) {
-        "failed" -> R.string.failed to Red
-        "interrupted" -> R.string.interrupted to Muted
+    val (label, color) = when {
+        item.outcome == "failed" -> R.string.failed to Red
+        item.outcome == "interrupted" -> R.string.interrupted to Muted
+        item.isUpdate -> R.string.lead_update_short to Blue
         else -> R.string.completed to Green
     }
     Text(stringResource(label), color = color, fontSize = 13.sp)
@@ -71,45 +74,82 @@ internal fun RecapCard(recap: Recap, board: Board, onOpen: (String) -> Unit, onA
     }
 }
 
+private data class MachineQuotaSection(
+    val machine: String?,
+    val providers: List<String>?,
+    val quotas: List<Quota>,
+)
+
 @Composable
 internal fun Quotas(hub: Hub?, revision: Int) {
     var loading by remember(hub, revision) { mutableStateOf(true) }
-    val providers by produceState<List<String>?>(null, hub, revision) {
-        value = if (hub == null) listOf("OpenAI") else hub.quotaProviders()
+    val sections by produceState<List<MachineQuotaSection>>(emptyList(), hub, revision) {
+        if (hub == null) {
+            value = listOf(MachineQuotaSection(
+                machine = null,
+                providers = listOf("OpenAI"),
+                quotas = listOf(Quota("OpenAI", listOf(Window("5h", 74, null, System.currentTimeMillis() + 7_200_000)))),
+            ))
+            loading = false
+            return@produceState
+        }
+        loading = true
+        val scopes = hub.quotaScopes()
+        value = coroutineScope {
+            scopes.map { scope ->
+                async {
+                    val providers = hub.quotaProviders(scope.directory)
+                    val loaded = providers.orEmpty().map { id ->
+                        async { hub.quota(id, scope.directory, scope.machine) }
+                    }.map { it.await() }
+                    MachineQuotaSection(scope.machine, providers, distinctQuotas(loaded))
+                }
+            }.map { it.await() }
+        }
         loading = false
     }
     val formatter = remember { DateTimeFormatter.ofPattern("dd/MM · HH:mm").withZone(ZoneId.systemDefault()) }
     Text(stringResource(R.string.quota_title), color = Muted, fontSize = 13.sp)
-    if (providers.isNullOrEmpty()) {
-        Text(stringResource(when {
-            loading -> R.string.quota_loading
-            providers == null -> R.string.quota_missing
-            else -> R.string.quota_empty
-        }), fontSize = 14.sp)
+    if (loading) {
+        Text(stringResource(R.string.quota_loading), fontSize = 14.sp)
+        return
     }
-    for (id in providers.orEmpty()) key(id) {
-        val quota by produceState<Quota?>(null, hub, revision) {
-            value = hub?.quota(id) ?: Quota(id, listOf(Window("5h", 74, null, System.currentTimeMillis() + 7_200_000)))
+    val visible = sections.filterIndexed { idx, section -> idx == 0 || !section.providers.isNullOrEmpty() }
+    val showHeaders = visible.size > 1
+    if (visible.isEmpty() || (visible.size == 1 && visible.first().providers.isNullOrEmpty())) {
+        val first = visible.firstOrNull()
+        Text(stringResource(if (first?.providers == null) R.string.quota_missing else R.string.quota_empty), fontSize = 14.sp)
+        return
+    }
+    for (section in visible) {
+        if (showHeaders && !section.machine.isNullOrBlank()) {
+            Text(section.machine, color = Orange, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 4.dp))
         }
-        val entry = quota
-        Text(entry?.provider ?: id, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        if (entry == null || entry.windows.isEmpty()) {
-            Text(stringResource(if (entry == null) R.string.quota_loading else R.string.quota_missing),
+        if (section.providers.isNullOrEmpty()) {
+            Text(stringResource(if (section.providers == null) R.string.quota_missing else R.string.quota_empty),
                 color = Muted, fontSize = 13.sp)
+            continue
         }
-        for (window in entry?.windows.orEmpty()) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text(window.label, fontSize = 14.sp)
-                    window.resetAt?.let {
-                        Text(stringResource(R.string.quota_reset, formatter.format(Instant.ofEpochMilli(it))),
-                            color = Muted, fontSize = 13.sp)
+        for (entry in section.quotas) key("${section.machine}:${entry.providerId}") {
+            Text(entry.provider, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            if (entry.windows.isEmpty()) {
+                Text(stringResource(R.string.quota_missing), color = Muted, fontSize = 13.sp)
+            }
+            for (window in entry.windows) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(window.label, fontSize = 14.sp)
+                        window.resetAt?.let {
+                            Text(stringResource(R.string.quota_reset, formatter.format(Instant.ofEpochMilli(it))),
+                                color = Muted, fontSize = 13.sp)
+                        }
                     }
+                    val remaining = window.remaining
+                    Text(if (remaining == null) window.value.orEmpty() else stringResource(R.string.quota_remaining, remaining),
+                        color = if (remaining != null && remaining <= 10) Orange else Color.White,
+                        fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 }
-                val remaining = window.remaining
-                Text(if (remaining == null) window.value.orEmpty() else stringResource(R.string.quota_remaining, remaining),
-                    color = if (remaining != null && remaining <= 10) Orange else Color.White,
-                    fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             }
         }
     }

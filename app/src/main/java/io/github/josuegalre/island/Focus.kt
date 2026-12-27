@@ -24,7 +24,19 @@ internal fun Board.focused(focus: Focus?): Board {
     val requests = pending.map { it.session }.toSet()
     val visible = sessions.filter { it.id in requests || focus.matches(it) }
     val ids = visible.map { it.id }.toSet()
-    return copy(sessions = visible, result = result?.takeIf { it.session in ids },
-        recent = recent.filter { focus.matches(it.session) }, pinned = pinned?.takeIf(focus::matches),
-        warnings = warnings.filterKeys { it in ids }, turns = turns.filterKeys { it in ids })
+    val visibleWorkflows = workflows.filter { focus.matches(it.sessionKey, it.directory) }
+    val visibleNews = news?.takeIf { item ->
+        item.sessionId in ids || (item.directory != null && focus.matches(item.sessionId.orEmpty(), item.directory))
+    }
+    return copy(
+        sessions = visible,
+        result = result?.takeIf { it.session in ids },
+        recent = recent.filter { focus.matches(it.session) },
+        pinned = pinned?.takeIf(focus::matches),
+        warnings = warnings.filterKeys { it in ids },
+        loopDetails = loopDetails.filterKeys { it in ids },
+        turns = turns.filterKeys { it in ids },
+        workflows = visibleWorkflows,
+        news = visibleNews,
+    )
 }

@@ -1,9 +1,9 @@
 package io.github.josuegalre.island
 
-import android.os.Bundle
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
         var saved by remember { mutableStateOf(connection.configured) }
         var routes by remember { mutableStateOf<HubRoutes?>(null) }
         var editTailscale by remember { mutableStateOf(false) }
+        var editRelay by remember { mutableStateOf(false) }
         var client by remember { mutableStateOf<Hub?>(null) }
         var board by remember { mutableStateOf(Board()) }
         var problem by remember { mutableStateOf<String?>(null) }
@@ -95,13 +96,20 @@ class MainActivity : ComponentActivity() {
         var revision by remember { mutableIntStateOf(0) }
         var privateMode by remember { mutableStateOf(connection.privateMode) }
         var focus by remember { mutableStateOf(connection.focus) }
+        var quietUntil by remember { mutableLongStateOf(connection.quietUntil) }
+        var notifications by remember { mutableStateOf(connection.notifications) }
         DisposableEffect(Unit) {
             val changes = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
                 focus = connection.focus
                 privateMode = connection.privateMode
+                quietUntil = connection.quietUntil
+                notifications = connection.notifications
             }
             connection.preferences.registerOnSharedPreferenceChangeListener(changes)
-            onDispose { connection.preferences.unregisterOnSharedPreferenceChangeListener(changes) }
+            onDispose {
+                connection.preferences.unregisterOnSharedPreferenceChangeListener(changes)
+                client?.close()
+            }
         }
         LaunchedEffect(saved, revision) {
             if (!saved) return@LaunchedEffect
@@ -114,27 +122,36 @@ class MainActivity : ComponentActivity() {
                 return@LaunchedEffect
             }
             routes = configured
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                connection.networks(configured).collectLatest { online ->
-                    client = null
-                    if (!online) {
-                        problem = getString(R.string.hub_offline)
-                        return@collectLatest
-                    }
-                    checking = true
-                    try {
-                        val hub = configured.select()
-                        board = hub.board(null, refreshQuestions = true)
-                        client = hub
-                        problem = null
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        problem = e.explanation()
-                    } finally {
-                        checking = false
+            try {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    connection.networks(configured).collectLatest { online ->
+                        client?.close()
+                        client = null
+                        if (!online) {
+                            problem = getString(R.string.hub_offline)
+                            return@collectLatest
+                        }
+                        checking = true
+                        var active: Hub? = null
+                        try {
+                            active = configured.select()
+                            board = active.board(null, refreshQuestions = true)
+                            client = active
+                            problem = null
+                        } catch (e: CancellationException) {
+                            active?.close()
+                            throw e
+                        } catch (e: Exception) {
+                            active?.close()
+                            problem = e.explanation()
+                        } finally {
+                            checking = false
+                        }
                     }
                 }
+            } finally {
+                client?.close()
+                client = null
             }
         }
         if (!saved) {
@@ -166,7 +183,9 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Incomplete) {
                             // Authentication succeeded; the hub is still loading its machines.
                         }
-                        val configured = HubRoutes(hub)
+                        val discoveredRelay = hub.relayCandidate()
+                        val serverId = discoveredRelay?.serverId ?: Hub.serverId(hub.url)
+                        val configured = HubRoutes(hub, serverId = serverId, relay = discoveredRelay)
                         withContext(Dispatchers.IO) { connection.save(configured, replaceHub = true) }
                         routes = configured
                         saved = true
@@ -192,6 +211,7 @@ class MainActivity : ComponentActivity() {
                     ?.let { if (it.isHttps) it.host else it.toString() } ?: "Hub",
                     Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = {
+                    client?.close()
                     connection.clear()
                     routes = null
                     client = null
@@ -203,22 +223,66 @@ class MainActivity : ComponentActivity() {
         }
         if (!saved) problem?.let { Text(it, color = Red) }
         if (saved) {
-            Row(Modifier.toggleable(privateMode, role = Role.Switch) { connection.privateMode = it },
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text(stringResource(R.string.private_mode), fontWeight = FontWeight.SemiBold)
-                    Text(stringResource(R.string.private_hint), color = Muted, fontSize = 14.sp)
-                }
-                Switch(privateMode, onCheckedChange = null)
-            }
+            ToggleRow(
+                title = stringResource(R.string.private_mode),
+                subtitle = stringResource(R.string.private_hint),
+                checked = privateMode,
+                onToggle = { connection.privateMode = it },
+            )
+            val quietMinutes = quietMinutesLeft(quietUntil)
+            ToggleRow(
+                title = if (quietMinutes > 0) stringResource(R.string.quiet_active, quietMinutes)
+                    else stringResource(R.string.quiet_title),
+                subtitle = stringResource(R.string.quiet_hint),
+                checked = quietMinutes > 0,
+                onToggle = { connection.toggleQuiet() },
+            )
+            Text(stringResource(R.string.notifications_section), color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            ToggleRow(
+                title = stringResource(R.string.notify_results_title),
+                subtitle = stringResource(R.string.notify_results_hint),
+                checked = notifications.results,
+                onToggle = { connection.notifyResults = it },
+            )
+            ToggleRow(
+                title = stringResource(R.string.notify_errors_title),
+                subtitle = stringResource(R.string.notify_errors_hint),
+                checked = notifications.errors,
+                onToggle = { connection.notifyErrors = it },
+            )
+            ToggleRow(
+                title = stringResource(R.string.notify_warnings_title),
+                subtitle = stringResource(R.string.notify_warnings_hint),
+                checked = notifications.warnings,
+                onToggle = { connection.notifyWarnings = it },
+            )
+            ToggleRow(
+                title = stringResource(R.string.notify_news_title),
+                subtitle = stringResource(R.string.notify_news_hint),
+                checked = notifications.news,
+                onToggle = { connection.notifyNews = it },
+            )
             val configured = routes
             if (configured != null && !privateMode) {
-                OutlinedButton(onClick = { editTailscale = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(if (configured.tailscale == null) R.string.add_tailscale else R.string.edit_tailscale))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { editTailscale = true }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(if (configured.tailscale == null) R.string.add_tailscale else R.string.edit_tailscale))
+                    }
+                    OutlinedButton(onClick = { editRelay = true }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(if (configured.relay == null) R.string.add_relay else R.string.edit_relay))
+                    }
                 }
                 if (editTailscale) TailscaleDialog(configured, client, { editTailscale = false }) {
                     editTailscale = false
                     routes = it
+                    client?.close()
+                    client = null
+                    revision++
+                }
+                if (editRelay) RelayDialog(configured, client, { editRelay = false }) {
+                    editRelay = false
+                    routes = it
+                    client?.close()
                     client = null
                     revision++
                 }
@@ -233,14 +297,32 @@ class MainActivity : ComponentActivity() {
             Text(when {
                 problem != null -> "Estado del hub"
                 client == null -> stringResource(R.string.connecting)
-                configured?.tailscale != null && !privateMode -> stringResource(
+                client?.isRelayed == true && !privateMode -> stringResource(R.string.connected_relay)
+                configured?.hasRemoteRoute == true && !privateMode -> stringResource(
                     if (client?.url == configured.tailscale) R.string.connected_tailscale else R.string.connected_lan)
                 else -> stringResource(R.string.connected)
             }, color = Muted, fontSize = 14.sp)
             Surface(shape = RoundedCornerShape(30.dp), color = Color.Black) {
                 val visible = if (client != null) board.focused(focus) else Board(problem = problem ?: stringResource(R.string.connecting))
-                IslandPanel(visible, onRefresh = { revision++ }, onOpen = { openSession(it) },
-                    hub = client, live = false, privateMode = privateMode, focus = focus, onFocus = { connection.focus = it },
+                IslandPanel(
+                    board = visible,
+                    onRefresh = { revision++ },
+                    onOpen = { openSession(it) },
+                    hub = client,
+                    live = false,
+                    privateMode = privateMode,
+                    focus = focus,
+                    onFocus = { connection.focus = it },
+                    quietUntil = quietUntil,
+                    onToggleQuiet = { connection.toggleQuiet() },
+                    onQueue = { session, start, text ->
+                        try {
+                            val current = requireNotNull(client)
+                            current.queue(session, start, text) { client === current && !privateMode && hasWindowFocus() }
+                        } finally {
+                            revision++
+                        }
+                    },
                     onStop = { session, start ->
                         try {
                             val current = requireNotNull(client)
@@ -248,7 +330,8 @@ class MainActivity : ComponentActivity() {
                         } finally {
                             revision++
                         }
-                    }) { session, ask, value ->
+                    },
+                ) { session, ask, value ->
                     try {
                         val current = requireNotNull(client)
                         current.reply(session, ask, value) { client === current && !privateMode && hasWindowFocus() }
@@ -258,6 +341,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } else Demo()
+    }
+
+    @Composable
+    private fun ToggleRow(title: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+        Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onToggle),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(title, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = Muted, fontSize = 14.sp)
+            }
+            Switch(checked, onCheckedChange = null)
+        }
     }
 
     @Composable
@@ -295,7 +390,7 @@ class MainActivity : ComponentActivity() {
                     scope.launch {
                         try {
                             val next = when {
-                                remove -> HubRoutes(routes.primary)
+                                remove -> HubRoutes(routes.primary, null, routes.relay?.serverId, routes.relay)
                                 url == null -> { error = R.string.invalid_tailscale; return@launch }
                                 else -> {
                                     val id = routes.serverId ?: Hub.serverId(routes.primary.url)
@@ -304,7 +399,7 @@ class MainActivity : ComponentActivity() {
                                         error = R.string.wrong_hub
                                         return@launch
                                     }
-                                    HubRoutes(routes.primary, url, id)
+                                    HubRoutes(routes.primary, url, id, routes.relay)
                                 }
                             }
                             withContext(Dispatchers.IO) { connection.save(next) }
@@ -331,16 +426,103 @@ class MainActivity : ComponentActivity() {
             }
         )
     }
+
+    @Composable
+    private fun RelayDialog(routes: HubRoutes, current: Hub?, dismiss: () -> Unit, saved: (HubRoutes) -> Unit) {
+        val scope = rememberCoroutineScope()
+        var saving by remember { mutableStateOf(false) }
+        var error by remember { mutableIntStateOf(0) }
+        val activeRelay = routes.relay
+        AlertDialog(
+            onDismissRequest = { if (!saving) dismiss() },
+            title = { Text(stringResource(R.string.relay_dialog_title)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.relay_hint))
+                    if (activeRelay != null) {
+                        val host = remember(activeRelay.relayUrl) {
+                            runCatching { relayHttpUrl(activeRelay.relayUrl).host }.getOrDefault(activeRelay.relayUrl)
+                        }
+                        Text(stringResource(R.string.relay_active_status, host), color = Green, fontSize = 14.sp)
+                    }
+                    if (error != 0) Text(stringResource(error), color = Red)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !saving, onClick = {
+                    saving = true
+                    error = 0
+                    scope.launch {
+                        try {
+                            val candidate = (current ?: routes.primary).relayCandidate()
+                            if (candidate == null) {
+                                error = R.string.relay_unavailable
+                                return@launch
+                            }
+                            val next = HubRoutes(routes.primary, routes.tailscale, routes.serverId ?: candidate.serverId, candidate)
+                            withContext(Dispatchers.IO) { connection.save(next) }
+                            saved(next)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            error = R.string.relay_save_error
+                        } finally {
+                            saving = false
+                        }
+                    }
+                }) {
+                    Text(stringResource(if (saving) R.string.verifying else R.string.relay_discover))
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (activeRelay != null) {
+                        TextButton(enabled = !saving, onClick = {
+                            saving = true
+                            scope.launch {
+                                try {
+                                    val next = HubRoutes(routes.primary, routes.tailscale,
+                                        routes.serverId.takeIf { routes.tailscale != null }, null)
+                                    withContext(Dispatchers.IO) { connection.save(next) }
+                                    saved(next)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    error = R.string.relay_save_error
+                                } finally {
+                                    saving = false
+                                }
+                            }
+                        }) { Text(stringResource(R.string.relay_remove), color = Red) }
+                    }
+                    TextButton(enabled = !saving, onClick = dismiss) { Text(stringResource(R.string.cancel)) }
+                }
+            },
+        )
+    }
 }
 
 @Composable
 private fun Demo() {
     var index by remember { mutableIntStateOf(0) }
     val mac = Session("demo", "Ajustar la isla compacta", "/openchamber-droplet", "aurora")
-    val pc = Session("test", "Validar el login", "/web", "SV5")
+    val pc = Session("test", "Validar el login", "/nodes/aabbccddeeff/web", "SV5")
+    val lead = Session("lead", stringResource(R.string.demo_lead), "/openchamber", "aurora", isLead = true)
     val child = mac.copy(id = "agent", title = stringResource(R.string.demo_agent), parent = mac.id)
     val sessions = listOf(mac, pc)
     val start = remember { System.currentTimeMillis() - 83_000 }
+    val demoWorkflow = WorkflowRun(
+        id = "wf_demo",
+        name = stringResource(R.string.demo_workflow_name),
+        parentSessionId = mac.id,
+        directory = mac.directory,
+        machine = mac.machine,
+        state = WorkflowState.RUNNING,
+        phases = listOf("Buscar", "Auditar", "Resumir"),
+        currentPhase = "Auditar",
+        agentsTotal = 4,
+        agentsDone = 2,
+    )
     val demo = when (index) {
         0 -> Board(sessions, listOf(Ask(mac.id, "a", "permission", "swift test",
             listOf(Choice("Rechazar", "reject"), Choice("Permitir una vez", "once")))))
@@ -354,14 +536,20 @@ private fun Demo() {
                     required = true, minimum = 1.toBigDecimal(), maximum = 5.toBigDecimal()))
             Board(sessions, listOf(Ask(pc.id, "b", "form", field.title, fields = fields)))
         }
-        2 -> Board(sessions + child, turns = mapOf(mac.id to Turn(start), child.id to Turn(start + 5_000),
-            pc.id to Turn(start - 300_000, retrying = true)),
-            warnings = mapOf(pc.id to Warning.QUIET))
-        else -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false, "result"))
+        2 -> Board(
+            sessions = sessions + child,
+            turns = mapOf(mac.id to Turn(start), child.id to Turn(start + 5_000), pc.id to Turn(start - 300_000, retrying = true)),
+            warnings = mapOf(pc.id to Warning.LOOPING),
+            loopDetails = mapOf(pc.id to LoopDetail("swift test", 3)),
+            machines = mapOf("aabbccddeeff" to MachineStatus("aabbccddeeff", "SV5", MachineReach.ONLINE, MachineSlots(4, 2))),
+            workflows = listOf(demoWorkflow),
+        )
+        3 -> Board(sessions, result = ResultNotice(mac.id, stringResource(R.string.demo_result), false, "result"))
+        else -> Board(listOf(lead), result = ResultNotice(lead.id, stringResource(R.string.demo_lead_update), false, "lead_msg"))
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Vista previa · Sin conexión", Modifier.weight(1f), color = Muted, fontSize = 14.sp)
-        TextButton(onClick = { index = (index + 1) % 5 }) { Text(stringResource(R.string.next_question)) }
+        TextButton(onClick = { index = (index + 1) % 6 }) { Text(stringResource(R.string.next_question)) }
     }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(32.dp)).background(Color.Black).padding(top = 14.dp)) {
         key(index) {
@@ -372,7 +560,7 @@ private fun Demo() {
             val agent = Completion("checked", stringResource(R.string.demo_agent_done), "succeeded", start + 20_000, mac.directory)
             IslandPanel(demo.copy(pinned = pin, models = mapOf(mac.id to SessionModel("openai", "GPT-6.3", 128_000))).focused(focus),
                 demoAgents = listOf(ListedSession(agent.id, agent.title, mac.id, mac.directory, agent)),
-                focus = focus, onFocus = { focus = it }, onPrompt = { _, _ -> },
+                focus = focus, onFocus = { focus = it }, onPrompt = { _, _ -> }, onQueue = { _, _, _ -> },
                 brief = index == 2, onPin = { pin = it }, onDismissRecap = { showRecap = false },
                 recap = if (showRecap) Recap(listOf(done), emptySet()) else null,
                 onRefresh = { index = 0 }, onOpen = { index = if (it.lastPathSegment == mac.id) 0 else 1 },

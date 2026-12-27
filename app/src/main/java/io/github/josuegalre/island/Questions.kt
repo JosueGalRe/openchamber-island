@@ -194,6 +194,10 @@ internal fun Ask.answer(answers: Answers): JsonObject {
         require(choices.any { it.value == answers.decision } && answers.values.isEmpty() && answers.note.isEmpty())
         return JsonObject().apply { addProperty("decision", answers.decision) }
     }
+    if (kind == "workflow-approval") {
+        require(answers.decision in setOf("approve", "decline") && answers.values.isEmpty() && answers.note.isEmpty())
+        return JsonObject()
+    }
     require(answers.decision == null && fields.isNotEmpty() && answers.values.keys.all { key -> fields.any { it.key == key } })
     val note = answers.note.trim()
     require(note.isEmpty() || acceptsNote)

@@ -660,7 +660,7 @@ class HubTest {
                 """{"sessionId":"ses_1","answered":["other@1","a@1"]}""", "{}")
             val ask = hub.board(null, refreshQuestions = true).pending.single()
             val answer = Answers(ask.fields.associate { it.key to ResponseField(text = "OK") })
-            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertTrue(runCatching { hub.reply(session.copy(isLead = true), ask, answer) { true } }.exceptionOrNull() is Changed)
             assertEquals(9, server.requestCount)
             repeat(7) { assertEquals("GET", server.next().method) }
             val calls = List(2) { server.next() }
@@ -678,7 +678,7 @@ class HubTest {
         MockWebServer().use { server ->
             val hub = Hub(server.url("/"), "test")
             server.serve("""{"data":$row}""", nodes, busy, """{"sessionId":"ses_1","answered":["a@1"]}""")
-            val result = runCatching { hub.reply(session, ask, answer) { server.requestCount < 4 } }
+            val result = runCatching { hub.reply(session.copy(isLead = true), ask, answer) { server.requestCount < 4 } }
             assertTrue(result.exceptionOrNull() is Changed)
             assertEquals(4, server.requestCount)
             repeat(3) { assertEquals("GET", server.next().method) }
@@ -698,12 +698,12 @@ class HubTest {
         MockWebServer().use { server ->
             val hub = Hub(server.url("/"), "test")
             server.serve(record.replace("\"at\":7", "\"at\":8"), nodes, idle)
-            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is Changed)
+            assertTrue(runCatching { hub.reply(session.copy(isLead = true), ask, answer) { true } }.exceptionOrNull() is Changed)
             repeat(3) { assertEquals("GET", server.next().method) }
             server.serve(record, idle, """{"sessionId":"ses_1","answered":["env@7"]}""")
             server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
             server.serve("{}")
-            assertTrue(runCatching { hub.reply(session, ask, answer) { true } }.exceptionOrNull() is HttpFailure)
+            assertTrue(runCatching { hub.reply(session.copy(isLead = true), ask, answer) { true } }.exceptionOrNull() is HttpFailure)
             repeat(2) { server.next() }
             val add = server.next()
             assertEquals("/api/openchamber/control", add.path)
@@ -1222,6 +1222,256 @@ class HubTest {
                 assertEquals(302, e.code)
             }
             assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun leadAutonomousWakesStayQuietAndUserRepliesAppearAsLeadUpdates() = runBlocking {
+        val other = """{"id":"ses_other","title":"Otro","location":{"directory":"/nodes/aabbccddeeff/app ui"}}"""
+        var leadMeta = """{"openchamber":{"lead":{"at":100}}}"""
+        var turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m1"},
+            {"type":"synthetic","metadata":{"source":"openchamber-wait"}},{"type":"idle"},{"type":"user","id":"u0"}]}"""
+        val snapshot = """{"complete":true,"sessions":{"ses_1":{"status":"idle"},"ses_other":{"status":"idle"}},"pending":{}}"""
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/sessions/status" -> snapshot
+                    "/api/openchamber/render/later" -> """{"pages":[]}"""
+                    "/api/openchamber/nodes" -> nodes
+                    "/api/session?limit=200" -> {
+                        val leadRow = json(detail).obj("data")!!.apply { add("metadata", json(leadMeta)) }
+                        """{"data":[$leadRow,$other]}"""
+                    }
+                    "/api/session/ses_1" -> {
+                        val leadRow = json(detail).obj("data")!!.apply { add("metadata", json(leadMeta)) }
+                        """{"data":$leadRow}"""
+                    }
+                    "/api/session/ses_other" -> """{"data":$other}"""
+                    "/api/session/ses_1/message?order=desc&limit=50" -> turnMessages
+                    "/api/session/ses_1/message?order=desc&limit=2" -> """{"data":[{"type":"idle"},{"type":"assistant","id":"m1"}]}"""
+                    "/api/session/ses_other/message?order=desc&limit=2" -> """{"data":[{"type":"idle"},{"type":"assistant","id":"mo"}]}"""
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val hub = Hub(server.url("/"), "test")
+            val existing = ResultNotice("ses_other", "Terminó", false, "mo")
+            val auto = ResultNotice("ses_1", "CI sigue corriendo", false, "m1")
+
+            // 1. Autonomous wake stays quiet and never replaces another session's active notice.
+            var savedNotice: ResultNotice? = existing
+            var savedHistory = listOf(existing)
+            var notified = true
+            val kept = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(auto)) { n, h, fresh ->
+                savedNotice = n; savedHistory = h; notified = fresh
+            }
+            assertFalse(notified)
+            assertEquals(existing, savedNotice)
+            assertEquals(listOf(existing), savedHistory)
+            assertEquals(existing, kept.result)
+            assertEquals("Listo", kept.summary)
+
+            // 2. User prompt turns the lead's reply into a blue lead update in result and Recent.
+            turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m2"},{"type":"user","id":"u1"}]}"""
+            val reply = ResultNotice("ses_1", "Dos ramas integradas.", false, "m2")
+            val updated = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(reply)) { n, h, fresh ->
+                savedNotice = n; savedHistory = h; notified = fresh
+            }
+            assertTrue(notified)
+            assertEquals(reply, savedNotice)
+            assertEquals(listOf(reply, existing), savedHistory)
+            assertEquals(reply, updated.result)
+            assertTrue(updated.latest!!.isUpdate)
+            assertEquals("Actualización", updated.summary)
+            assertTrue(updated.recent.first().isUpdate)
+
+            // Cached by (session, messageId): a follow-up snapshot does not re-read message history.
+            val beforeCache = server.requestCount
+            val cached = hub.board(savedNotice, savedHistory)
+            assertEquals(reply, cached.result)
+            assertEquals(beforeCache + 1, server.requestCount)
+
+            // 3. A subsequent autonomous wake clears the lead's prior update and stays silent.
+            turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m3"},
+                {"type":"synthetic","metadata":{"source":"openchamber-session"}},{"type":"idle"},{"type":"user","id":"u1"}]}"""
+            val auto2 = ResultNotice("ses_1", "Subagente terminó.", false, "m3")
+            val silent = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(auto2)) { n, h, fresh ->
+                savedNotice = n; savedHistory = h; notified = fresh
+            }
+            assertFalse(notified)
+            assertNull(savedNotice)
+            assertEquals(listOf(existing), savedHistory)
+            assertNull(silent.result)
+            assertEquals(listOf("ses_other"), silent.recent.map { it.session.id })
+
+            // 4. An autonomous failure still announces as an error without inspecting message history.
+            val failure = ResultNotice("ses_1", "Cuota agotada", true, "m4")
+            val beforeFail = server.requestCount
+            val failed = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(failure)) { n, h, fresh ->
+                savedNotice = n; savedHistory = h; notified = fresh
+            }
+            assertTrue(notified)
+            assertEquals(failure, failed.result)
+            assertFalse(failed.latest!!.isUpdate)
+            assertEquals("Error", failed.summary)
+            val failPaths = List(server.requestCount - beforeFail) { server.next().path }
+            assertFalse(failPaths.any { it!!.contains("/message?order=desc&limit=50") })
+
+            // 5. Removing the lead mark turns it back into an ordinary session.
+            leadMeta = """{"openchamber":{}}"""
+            val ordinary = ResultNotice("ses_1", "Terminé", false, "m5")
+            val done = hub.board(savedNotice, savedHistory, refreshQuestions = true, arrived = listOf(ordinary)) { n, h, fresh ->
+                savedNotice = n; savedHistory = h; notified = fresh
+            }
+            assertTrue(notified)
+            assertFalse(done.sessions.single { it.id == "ses_1" }.isLead)
+            assertFalse(done.latest!!.isUpdate)
+            assertEquals("Listo", done.summary)
+        }
+    }
+
+    @Test fun leadUserSyntheticsAndNewDigestQuestionsFollowDropletRules() = runBlocking {
+        for (meta in listOf(
+            """{"openchamberLeadAnswer":{"answers":[]}}""",
+            """{"openchamberUiBlockAnswer":{"messageId":"m","block":"b"}}""",
+            """{"openchamberContext":{"kind":"file"}}""",
+            """{"source":"openchamber-page-answer"}""",
+            """{"source":"openchamber-lead-handover"}""",
+        )) assertTrue(meta, isUserSynthetic(json(meta)))
+        for (meta in listOf(
+            """{}""",
+            """{"openchamberLeadAnswer":null}""",
+            """{"source":"openchamber-wait"}""",
+            """{"source":"openchamber-session"}""",
+        )) assertFalse(meta, isUserSynthetic(json(meta)))
+        assertFalse(isUserSynthetic(null))
+
+        // Child and owned sessions inheriting lead metadata are never leads.
+        val base = json(detail).obj("data")!!.apply { add("metadata", json("""{"openchamber":{"lead":{"at":1}}}""")) }
+        assertTrue(base.isLead())
+        assertFalse(base.deepCopy().apply { addProperty("parentID", "ses_parent") }.isLead())
+        assertFalse(base.deepCopy().apply {
+            obj("metadata")!!.obj("openchamber")!!.addProperty("kind", "operator-child")
+        }.isLead())
+        assertFalse(base.deepCopy().apply {
+            obj("metadata")!!.obj("openchamber")!!.addProperty("kind", "workflow-agent")
+        }.isLead())
+
+        var questions = "[]"
+        var snapshot = idle
+        var turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m1"},
+            {"type":"synthetic","metadata":{"openchamberLeadAnswer":{"answers":[{"question":"¿Sigo?","answer":"Sí"}]}}},
+            {"type":"idle"}]}"""
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/sessions/status" -> snapshot
+                    "/api/openchamber/render/later" -> """{"pages":[]}"""
+                    "/api/openchamber/nodes" -> nodes
+                    "/api/session?limit=200", "/api/session/ses_1" -> {
+                        val row = json(detail).obj("data")!!.apply {
+                            add("metadata", json("""{"openchamber":{"lead":{"at":1,"digest":{"questions":$questions}}}}"""))
+                        }
+                        if (request.path!!.contains("limit=200")) """{"data":[$row]}""" else """{"data":$row}"""
+                    }
+                    "/api/session/ses_1/message?order=desc&limit=50" -> turnMessages
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val hub = Hub(server.url("/"), "test")
+            // Digest answer counts as a user turn and produces a lead update.
+            val r1 = ResultNotice("ses_1", "Avanzando.", false, "m1")
+            var notified = false
+            val first = hub.board(null, refreshQuestions = true, arrived = listOf(r1)) { _, _, fresh -> notified = fresh }
+            assertTrue(notified)
+            assertEquals(r1, first.result)
+            assertTrue(first.latest!!.isUpdate)
+
+            // Opening a new digest question during a user turn suppresses the redundant update notice.
+            snapshot = busy
+            hub.board(null, refreshQuestions = true)
+            questions = """[{"id":"auth","at":1,"question":"¿OAuth o API key?"}]"""
+            snapshot = idle
+            turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m2"},{"type":"user","id":"u2"},{"type":"idle"}]}"""
+            val r2 = ResultNotice("ses_1", "Agregué una pregunta.", false, "m2")
+            var savedHistory = emptyList<ResultNotice>()
+            val asked = hub.board(null, savedHistory, refreshQuestions = true, arrived = listOf(r2)) { _, h, fresh ->
+                savedHistory = h; notified = fresh
+            }
+            assertFalse(notified)
+            assertEquals("auth@1", asked.pending.single().id)
+            assertNull(asked.result)
+            assertTrue(asked.recent.isEmpty())
+
+            // A later user turn leaving auth@1 untouched keeps the update in Recent while auth@1 stays pending.
+            snapshot = busy.replace("5000", "9000")
+            hub.board(null, refreshQuestions = true)
+            snapshot = idle
+            turnMessages = """{"data":[{"type":"idle"},{"type":"assistant","id":"m3"},{"type":"user","id":"u3"},{"type":"idle"}]}"""
+            val r3 = ResultNotice("ses_1", "Está en fix/auth.", false, "m3")
+            val untouched = hub.board(null, savedHistory, refreshQuestions = true, arrived = listOf(r3)) { _, h, fresh ->
+                savedHistory = h; notified = fresh
+            }
+            assertTrue(notified)
+            assertEquals("auth@1", untouched.pending.single().id)
+            assertNull(untouched.result)
+            assertEquals(listOf(r3), savedHistory)
+            assertTrue(untouched.recent.single().isUpdate)
+        }
+    }
+
+    @Test fun leadTurnLookupPaginatesAndStopsAtTurnBoundaries() = runBlocking {
+        val lead = session.copy(isLead = true)
+        MockWebServer().use { server ->
+            val hub = Hub(server.url("/"), "test")
+            // Multi-page user turn.
+            server.serve(
+                """{"data":[{"type":"idle"},{"type":"assistant","id":"m2"}],"cursor":{"next":"p2"}}""",
+                """{"data":[{"type":"assistant","id":"m1"},{"type":"user","id":"u1"},{"type":"idle"}]}"""
+            )
+            assertEquals(true, hub.turnFromUser(lead, "m2"))
+            // Interrupted user turn followed by autonomous turn stops at idle.
+            server.serve("""{"data":[{"type":"idle"},{"type":"assistant","id":"m3"},
+                {"type":"synthetic","metadata":{"source":"openchamber-wait"}},{"type":"idle"},
+                {"type":"assistant","id":"m_old"},{"type":"user","id":"u1"}]}""")
+            assertEquals(false, hub.turnFromUser(lead, "m3"))
+            // Newly queued user message above the idle marker does not leak into the previous autonomous turn.
+            server.serve("""{"data":[{"type":"user","id":"u_next"},{"type":"idle"},{"type":"assistant","id":"m4"},
+                {"type":"synthetic","metadata":{"source":"openchamber-session"}},{"type":"idle"},{"type":"user","id":"u0"}]}""")
+            assertEquals(false, hub.turnFromUser(lead, null))
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test fun unlockRecapSkipsAutonomousLeadWakesAndMarksUserLeadRepliesAsUpdates() = runBlocking {
+        val listing = """{"data":[
+            {"id":"lead_auto","title":"Lead auto","location":{"directory":"/app"},"outcome":"succeeded","time":{"idle":120},
+             "metadata":{"openchamber":{"lead":{"at":1}}}},
+            {"id":"lead_user","title":"Lead reply","location":{"directory":"/app"},"outcome":"succeeded","time":{"idle":150},
+             "metadata":{"openchamber":{"lead":{"at":2}}}},
+            {"id":"lead_fail","title":"Lead fail","location":{"directory":"/app"},"outcome":"failed","time":{"idle":160},
+             "metadata":{"openchamber":{"lead":{"at":3}}}},
+            {"id":"normal","title":"Normal","location":{"directory":"/app"},"outcome":"succeeded","time":{"idle":170}}
+        ]}"""
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setBody(when (request.path) {
+                    "/api/session?limit=200" -> listing
+                    "/api/session/lead_auto/message?order=desc&limit=50" ->
+                        """{"data":[{"type":"idle"},{"type":"assistant","id":"a1"},
+                            {"type":"synthetic","metadata":{"source":"openchamber-wait"}},{"type":"idle"},{"type":"user","id":"u0"}]}"""
+                    "/api/session/lead_user/message?order=desc&limit=50" ->
+                        """{"data":[{"type":"idle"},{"type":"assistant","id":"a2"},{"type":"user","id":"u1"},{"type":"idle"}]}"""
+                    else -> error("Unexpected request: ${request.path}")
+                })
+            }
+            val done = Hub(server.url("/"), "test").completed(100, 200)
+            assertEquals(listOf("normal", "lead_fail", "lead_user"), done.map { it.id })
+            assertFalse(done[0].isUpdate)
+            assertFalse(done[1].isUpdate)
+            assertTrue(done[1].isLead)
+            assertTrue(done[2].isUpdate)
+            assertTrue(done[2].isLead)
+            // Failed leads and ordinary sessions do not trigger message lookups.
+            assertEquals(3, server.requestCount)
         }
     }
 }

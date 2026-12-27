@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.core.net.toUri
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -49,24 +50,133 @@ import kotlinx.coroutines.launch
 
 val Orange = Color(0xFFFFAE58)
 val Green = Color(0xFF71DEA2)
+val Blue = Color(0xFF7CC4FF)
 val Red = Color(0xFFFFAAA5)
 val Yellow = Color(0xFFFFDA70)
-internal val Warning.label get() = if (this == Warning.COMMAND) R.string.command_warning else R.string.quiet_warning
+internal val Warning.label get() = when (this) {
+    Warning.COMMAND -> R.string.command_warning
+    Warning.LOOPING -> R.string.loop_warning
+    Warning.QUIET -> R.string.quiet_warning
+}
+internal val SafetyHold.labelRes get() = when (this) {
+    SafetyHold.READ_ONLY -> R.string.hold_read_only
+    SafetyHold.WRITES_PROJECT -> R.string.hold_writes_project
+    SafetyHold.GIT_HISTORY -> R.string.hold_git_history
+    SafetyHold.DELETES_DATA -> R.string.hold_deletes_data
+    SafetyHold.SYSTEM_CHANGE -> R.string.hold_system_change
+    SafetyHold.EXTERNAL_SIDE_EFFECT -> R.string.hold_external_side_effect
+    SafetyHold.DATA_EXFILTRATION -> R.string.hold_data_exfiltration
+    SafetyHold.SKIPPED -> R.string.hold_skipped
+    SafetyHold.GENERIC -> R.string.hold_generic
+}
 val Muted = Color(0xFFB7B7BD)
 val Wash = Color(0xFF242426)
 
+internal data class ReplyPreset(val labelRes: Int, val promptRes: Int)
+
+internal fun quickReplyPresets(
+    failed: Boolean,
+    isUpdate: Boolean,
+    hasChanges: Boolean,
+    testsFailed: Boolean,
+): List<ReplyPreset> = when {
+    isUpdate && !failed -> emptyList()
+    testsFailed -> listOf(
+        ReplyPreset(R.string.preset_fix_tests_label, R.string.preset_fix_tests_prompt),
+        ReplyPreset(R.string.preset_diagnose_label, R.string.preset_diagnose_prompt),
+        ReplyPreset(R.string.retry_action, R.string.retry_prompt),
+    )
+    failed -> listOf(
+        ReplyPreset(R.string.retry_action, R.string.retry_prompt),
+        ReplyPreset(R.string.preset_diagnose_label, R.string.preset_diagnose_prompt),
+    )
+    hasChanges -> listOf(
+        ReplyPreset(R.string.preset_commit_label, R.string.preset_commit_prompt),
+        ReplyPreset(R.string.preset_tests_label, R.string.preset_tests_prompt),
+        ReplyPreset(R.string.preset_review_label, R.string.preset_review_prompt),
+    )
+    else -> listOf(
+        ReplyPreset(R.string.preset_summarize_label, R.string.preset_summarize_prompt),
+        ReplyPreset(R.string.preset_next_steps_label, R.string.preset_next_steps_prompt),
+        ReplyPreset(R.string.continue_action, R.string.continue_prompt),
+    )
+}
+
+internal fun sortActiveSessions(sessions: List<Session>, board: Board): List<Session> {
+    val pendingIds = board.pending.map { it.session }.toSet()
+    val failedRecent = board.recent.filter { it.notice.failed }.map { it.session.id }.toSet()
+    return sessions.sortedWith(compareBy<Session>(
+        { session ->
+            when {
+                session.id in pendingIds -> 0
+                session.id in failedRecent -> 1
+                session.id in board.warnings -> 2
+                board.turns[session.id]?.retrying == true -> 3
+                else -> 4
+            }
+        },
+        { session -> board.turns[session.id]?.startedAt ?: Long.MAX_VALUE },
+        { it.id },
+    ))
+}
+
+internal fun quietMinutesLeft(quietUntil: Long, now: Long = System.currentTimeMillis()): Int {
+    val remaining = quietUntil - now
+    if (remaining <= 0L) return 0
+    return ((remaining + 59_999L) / 60_000L).toInt()
+}
+
 private fun sessionLink(id: String) = Uri.Builder().scheme("openchamber").authority("session").appendPath(id).build()
 
-private fun Session.link() = if (standalone) Uri.Builder().scheme("openchamber").authority("workflow-run")
-    .appendPath(id.substringAfter(':')).appendQueryParameter("dir", directory).build() else sessionLink(id)
+private fun workflowLink(id: String, directory: String) = Uri.Builder().scheme("openchamber").authority("workflow-run")
+    .appendPath(id).apply { if (directory.isNotBlank()) appendQueryParameter("dir", directory) }.build()
+
+private fun Session.link() = if (standalone) workflowLink(id.substringAfter(':'), directory) else sessionLink(id)
 
 fun Context.openSession(link: Uri) {
+    val intent = Intent(Intent.ACTION_VIEW, link).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (link.scheme != "https") intent.setPackage("com.openchamber.app")
     try {
-        startActivity(Intent(Intent.ACTION_VIEW, link).setPackage("com.openchamber.app")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startActivity(intent)
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(this, "Instalá OpenChamber para abrir la sesión.", Toast.LENGTH_SHORT).show()
+        val message = if (link.scheme == "https") "No se encontró un navegador para abrir el enlace."
+            else "Instalá OpenChamber para abrir la sesión."
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
+}
+
+@Composable
+private fun machineBadgeText(status: MachineStatus, now: Long): String? = when (status.reach) {
+    MachineReach.ONLINE -> status.slots?.let {
+        if (it.free > 0) pluralStringResource(R.plurals.machine_slots_free, it.free, it.free)
+        else stringResource(R.string.machine_slots_busy, it.total, it.total)
+    }
+    MachineReach.CHECKING -> stringResource(R.string.machine_checking)
+    MachineReach.STALE -> stringResource(R.string.machine_stale)
+    MachineReach.REFUSED -> stringResource(R.string.machine_refused)
+    MachineReach.NEEDS_UPDATE -> stringResource(R.string.machine_needs_update)
+    MachineReach.UNREACHABLE -> {
+        val seen = status.lastSeenAt?.let { at ->
+            val minutes = ((now - at).coerceAtLeast(0L) / 60_000L).toInt()
+            when {
+                minutes < 1 -> stringResource(R.string.machine_seen_now)
+                minutes < 60 -> stringResource(R.string.machine_seen_min, minutes)
+                minutes < 1440 -> stringResource(R.string.machine_seen_hours, minutes / 60)
+                else -> stringResource(R.string.machine_seen_days, minutes / 1440)
+            }
+        }
+        if (seen != null) stringResource(R.string.machine_unreachable_seen, seen)
+        else stringResource(R.string.machine_unreachable)
+    }
+}
+
+@Composable
+private fun machineWarningNote(status: MachineStatus): String? = when (status.reach) {
+    MachineReach.UNREACHABLE -> stringResource(R.string.machine_unheard_note, status.name)
+    MachineReach.REFUSED -> stringResource(R.string.machine_refused_note, status.name)
+    MachineReach.NEEDS_UPDATE -> stringResource(R.string.machine_update_note, status.name)
+    MachineReach.STALE -> stringResource(R.string.machine_stale_note, status.name)
+    MachineReach.ONLINE, MachineReach.CHECKING -> null
 }
 
 @Composable
@@ -99,8 +209,11 @@ private fun Subject(session: Session, model: String?) {
         Image(painterResource(R.drawable.cube), null, Modifier.size(32.dp))
         Column {
             Text(session.title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            if (session.project.isNotBlank() && session.project != session.title)
-                Text(session.project, color = Muted, fontSize = 13.sp)
+            val subtitle = listOfNotNull(
+                session.project.takeIf { it.isNotBlank() && it != session.title },
+                if (session.scheduled) stringResource(R.string.scheduled_label) else null,
+            ).joinToString(" · ")
+            if (subtitle.isNotBlank()) Text(subtitle, color = Muted, fontSize = 13.sp)
             if (model != null) Text(model, color = Muted, fontSize = 13.sp)
         }
     }
@@ -153,7 +266,7 @@ private fun PanelBody(maxHeight: Dp, padding: Dp, tint: Color, content: @Composa
 }
 
 private data class Stop(val session: Session, val startedAt: Long)
-private enum class Page { SESSIONS, FOCUS, QUOTAS, PROMPT, ANSWER }
+private enum class Page { SESSIONS, FOCUS, QUOTAS, PROMPT, QUEUE, ANSWER }
 
 @Composable
 private fun activityLabel(tool: Tool?, retrying: Boolean): String {
@@ -186,11 +299,53 @@ private fun Elapsed(start: Long, offset: Long) {
 }
 
 @Composable
-private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: (String) -> Unit,
+private fun NewsCard(news: NewsNotice, onOpen: (Uri) -> Unit, onDismiss: () -> Unit) {
+    val accent = when {
+        news.failed -> Red
+        news.kind == NewsKind.WORKFLOW_DONE -> Green
+        else -> Blue
+    }
+    val icon = when {
+        news.failed -> R.drawable.failure
+        news.kind == NewsKind.WORKFLOW_DONE -> R.drawable.success
+        else -> R.drawable.update
+    }
+    val targetUri = when {
+        news.url != null -> news.url.toUri()
+        news.sessionId != null && news.sessionId.startsWith("workflow-run:") ->
+            workflowLink(news.sessionId.removePrefix("workflow-run:"), news.directory.orEmpty())
+        news.sessionId != null -> sessionLink(news.sessionId)
+        else -> null
+    }
+    Column(Modifier.fillMaxWidth().background(Color(0xFF1C1D1F), RoundedCornerShape(16.dp))
+        .padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Image(painterResource(icon), null, Modifier.size(18.dp))
+            Text(news.title, Modifier.weight(1f), color = accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = onDismiss, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                Text(stringResource(R.string.dismiss_news), color = Muted, fontSize = 12.sp)
+            }
+        }
+        if (news.body.isNotBlank()) {
+            Text(news.body, color = Color.White, fontSize = 14.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        if (targetUri != null) {
+            Action(
+                stringResource(if (news.url != null) R.string.open_pr else R.string.open_session),
+                Modifier.fillMaxWidth(),
+            ) { onOpen(targetUri) }
+        }
+    }
+}
+
+@Composable
+private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: (Uri) -> Unit,
                         onAsk: (Ask) -> Unit, onResult: (Finished) -> Unit, onStop: ((Stop) -> Unit)?,
-                        models: Map<String, String>, brief: Boolean, onPin: (Session?) -> Unit,
-                        recap: Recap?, onDismissRecap: () -> Unit, onProgress: (ProgressEvent) -> Unit,
-                        focus: Focus?, onPage: (Page) -> Unit, demoAgents: List<ListedSession>) {
+                        onQueue: ((Stop) -> Unit)?, models: Map<String, String>, brief: Boolean,
+                        onPin: (Session?) -> Unit, recap: Recap?, onDismissRecap: () -> Unit,
+                        onProgress: (ProgressEvent) -> Unit, onLoopChange: (String, LoopDetail?) -> Unit,
+                        focus: Focus?, quietUntil: Long, onToggleQuiet: (() -> Unit)?,
+                        onDismissNews: () -> Unit, onPage: (Page) -> Unit, demoAgents: List<ListedSession>) {
     val running = board.active.filter { session ->
         session.directory.isNotBlank() && board.pending.none { it.session == session.id }
     }
@@ -198,7 +353,7 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
     val tools by produceState(emptyMap<String, Tool?>(), hub, running, board.turns.mapValues { it.value.startedAt }, revision) {
         value = emptyMap()
         if (hub != null && running.isNotEmpty()) {
-            hub.tools(running, onProgress).conflate().catch { emit(emptyMap()) }.collect { value = it }
+            hub.tools(running, onProgress, onLoopChange).conflate().catch { emit(emptyMap()) }.collect { value = it }
             value = emptyMap()
         }
     }
@@ -213,12 +368,21 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
     }
     val grouped = agents.values.flatten().map { it.id }.toSet() - board.pending.map { it.session }
     var expanded by remember { mutableStateOf(setOf<String>()) }
+    val now = System.currentTimeMillis() + board.clockOffset
+    val quietMinutes = quietMinutesLeft(quietUntil)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(board.summary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            if (hub != null) Text(stringResource(R.string.connected), color = Muted, fontSize = 13.sp)
+            if (hub != null) Text(stringResource(if (hub.isRelayed) R.string.connected_relay else R.string.connected), color = Muted, fontSize = 13.sp)
         }
         TextButton(onClick = { revision++; onRefresh() }) { Text(stringResource(R.string.refresh), color = Muted) }
+    }
+    if (quietMinutes > 0 && onToggleQuiet != null) {
+        Row(Modifier.fillMaxWidth().background(Wash, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.quiet_active, quietMinutes), Modifier.weight(1f), color = Muted, fontSize = 13.sp)
+            TextButton(onClick = onToggleQuiet) { Text(stringResource(R.string.quiet_clear), color = Orange, fontSize = 13.sp) }
+        }
     }
     if (brief || focus != null) {
         if (focus != null) {
@@ -232,12 +396,14 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
             if (brief) Action(stringResource(R.string.quota_short), Modifier.weight(1f)) { onPage(Page.QUOTAS) }
         }
     }
-    if (recap != null) RecapCard(recap, board, onOpen, onAsk, onDismissRecap, onPin.takeIf { brief })
+    board.news?.let { NewsCard(it, onOpen, onDismissNews) }
+    if (recap != null) RecapCard(recap, board, { onOpen(sessionLink(it)) }, onAsk, onDismissRecap, onPin.takeIf { brief })
     // A parent can go idle while its background agents are still running.
     val waiting = overview.distinctBy { it.id }.filter { item ->
         item.id in agents && item.id != pinned?.id && active.none { it.id == item.id }
     }.map { Session(it.id, it.title, it.directory, "") }
-    val roots = listOfNotNull(pinned) + active.filterNot { it.id == pinned?.id || it.id in grouped } + waiting
+    val ungrouped = sortActiveSessions(active.filterNot { it.id == pinned?.id || it.id in grouped }, board)
+    val roots = listOfNotNull(pinned) + ungrouped + waiting
     val byParent = active.filter { it.id in grouped && it.id != pinned?.id }.groupBy { it.parent }
     val entries = roots.flatMap { root ->
         if (root.id in expanded) listOf(root) + byParent[root.id].orEmpty() else listOf(root)
@@ -249,26 +415,37 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
         val completion = if (idle) recap?.completed?.find { it.id == entry.id }
             ?: overview.find { it.id == entry.id }?.completed else null
         val warning = board.warnings[entry.id]
+        val loop = board.loopDetails[entry.id]
+        val machineStatus = board.machineStatus(entry)
+        val unheard = machineStatus?.isUnheard == true
         for (request in requests.ifEmpty { listOf(null) }) {
             if (request != null && recap?.requests?.contains(request.key) == true) continue
             val turn = board.turns[entry.id]
             val start = turn?.startedAt?.takeIf { request == null }
+            val canStop = start != null && entry.directory.isNotBlank() && onStop != null && !unheard
+            val canQueue = start != null && entry.directory.isNotBlank() && onQueue != null && !unheard && !entry.standalone
             key(entry.id, request?.key) {
                 val indent = if (entry.id in grouped && entry.id != pinned?.id) 18.dp else 0.dp
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(start = indent)) {
-                    val controls = if (brief) 96.dp else 48.dp
+                    val buttonCount = (if (brief && !entry.standalone && entry !in waiting) 1 else 0) +
+                        (if (canQueue) 1 else 0) + (if (canStop) 1 else 0)
+                    val controls = (buttonCount * 48).dp
                     // Android scales sp nonlinearly. Measure at the actual title size.
                     val titleSize = with(LocalDensity.current) { 15.sp.toDp() }
                     val stacked = maxWidth < controls + 31.dp + titleSize * 9
                     val details: @Composable (Modifier) -> Unit = { width ->
                         Row(width.clickable {
-                            if (request != null) onAsk(request) else if (previous != null) onResult(previous) else onOpen(entry.id)
+                            if (request != null) onAsk(request) else if (previous != null) onResult(previous) else onOpen(entry.link())
                         }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                             Image(painterResource(when {
                                 request != null -> R.drawable.hand
                                 warning != null -> R.drawable.warning
-                                previous != null -> if (previous.notice.failed) R.drawable.failure else R.drawable.success
-                                completion?.outcome == "succeeded" -> R.drawable.success
+                                previous != null -> when {
+                                    previous.notice.failed -> R.drawable.failure
+                                    previous.isUpdate -> R.drawable.update
+                                    else -> R.drawable.success
+                                }
+                                completion?.outcome == "succeeded" -> if (completion.isUpdate) R.drawable.update else R.drawable.success
                                 completion?.outcome == "failed" -> R.drawable.failure
                                 else -> R.drawable.cube
                             }), null, Modifier.size(21.dp))
@@ -277,10 +454,25 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                     Text(entry.title, Modifier.weight(1f), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                     if (!stacked && start != null) Elapsed(start, board.clockOffset)
                                 }
-                                if (entry.origin.isNotBlank()) Text(entry.origin, color = Muted, fontSize = 13.sp)
+                                val badge = machineStatus?.let { machineBadgeText(it, now) }
+                                val meta = listOfNotNull(
+                                    entry.origin.takeIf(String::isNotBlank),
+                                    if (entry.scheduled) stringResource(R.string.scheduled_label) else null,
+                                    badge,
+                                ).joinToString(" · ")
+                                if (meta.isNotBlank()) {
+                                    val metaColor = when {
+                                        unheard -> Red
+                                        machineStatus?.isOutOfDate == true -> Yellow
+                                        else -> Muted
+                                    }
+                                    Text(meta, color = metaColor, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                                 models[entry.id]?.let { Text(it, color = Muted, fontSize = 13.sp) }
-                                if (request != null) Text(request.title, color = Orange, fontSize = 13.sp)
-                                else if (idle) {
+                                if (request != null) {
+                                    val askLabel = request.holdReason?.let { stringResource(it.labelRes) } ?: request.title
+                                    Text(askLabel, color = if (request.holdReason != null) Yellow else Orange, fontSize = 13.sp)
+                                } else if (idle) {
                                     if (previous == null && completion != null) Outcome(completion)
                                     else Text(previous?.notice?.message ?: stringResource(R.string.idle),
                                         color = if (previous?.notice?.failed == true) Red else Muted,
@@ -290,7 +482,12 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                         animationSpec = tween(150), label = "Actividad") {
                                         Text(it, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    if (warning != null) Text(stringResource(warning.label), color = Yellow, fontSize = 13.sp)
+                                    if (warning != null) {
+                                        val warnText = if (warning == Warning.LOOPING && loop != null)
+                                            stringResource(R.string.loop_warning_detail, loop.failures, loop.target)
+                                        else stringResource(warning.label)
+                                        Text(warnText, color = Yellow, fontSize = 13.sp)
+                                    }
                                 }
                             }
                         }
@@ -304,8 +501,14 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
                                 if (start != null) Elapsed(start, board.clockOffset)
                             }
                             if (brief && !entry.standalone && entry !in waiting) Pin(entry, pinned?.id == entry.id, onPin)
-                            if (start != null && entry.directory.isNotBlank() && onStop != null) {
-                                IconButton(onClick = { onStop(Stop(entry, start)) }) {
+                            if (canQueue) {
+                                IconButton(onClick = { onQueue?.invoke(Stop(entry, requireNotNull(start))) }) {
+                                    Icon(painterResource(R.drawable.queue),
+                                        contentDescription = stringResource(R.string.queue_session, entry.title), tint = Muted)
+                                }
+                            }
+                            if (canStop) {
+                                IconButton(onClick = { onStop?.invoke(Stop(entry, requireNotNull(start))) }) {
                                     Icon(painterResource(R.drawable.stop),
                                         contentDescription = stringResource(R.string.stop_session, entry.title), tint = Red)
                                 }
@@ -318,8 +521,33 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
         val children = agents[entry.id] ?: continue
         val open = entry.id in expanded
         key(entry.id) {
-            AgentGroup(entry, children, open, onOpen) {
+            AgentGroup(entry, children, open, { onOpen(sessionLink(it)) }) {
                 expanded = if (open) expanded - entry.id else expanded + entry.id
+            }
+        }
+    }
+    if (board.workflows.isNotEmpty()) {
+        Text(stringResource(R.string.workflows_section), color = Muted, fontSize = 13.sp)
+        for (run in board.workflows) key("wf:${run.id}") {
+            Row(Modifier.fillMaxWidth().clickable { onOpen(workflowLink(run.id, run.directory)) }.heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Image(painterResource(R.drawable.cube), null, Modifier.size(21.dp))
+                Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                    Text(run.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val phaseText = if (run.phaseIndex != null && run.currentPhase != null) {
+                        stringResource(R.string.workflow_phase, run.phaseIndex!!, run.phases.size, run.currentPhase)
+                    } else {
+                        stringResource(if (run.state == WorkflowState.WAITING) R.string.workflow_waiting else R.string.workflow_running)
+                    }
+                    val agentsText = when {
+                        run.agentsTotal == 0 -> null
+                        run.agentsFailed > 0 -> pluralStringResource(R.plurals.workflow_agents_failed, run.agentsTotal, run.agentsDone, run.agentsTotal, run.agentsFailed)
+                        else -> pluralStringResource(R.plurals.workflow_agents, run.agentsTotal, run.agentsDone, run.agentsTotal)
+                    }
+                    val detail = listOfNotNull(phaseText, agentsText).joinToString(" · ")
+                    Text(detail, color = if (run.agentsFailed > 0) Yellow else Muted, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -329,7 +557,11 @@ private fun SessionList(board: Board, hub: Hub?, onRefresh: () -> Unit, onOpen: 
         val notice = item.notice
         Row(Modifier.fillMaxWidth().clickable { onResult(item) }.heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Image(painterResource(if (notice.failed) R.drawable.failure else R.drawable.success), null, Modifier.size(21.dp))
+            Image(painterResource(when {
+                notice.failed -> R.drawable.failure
+                item.isUpdate -> R.drawable.update
+                else -> R.drawable.success
+            }), null, Modifier.size(21.dp))
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(item.session.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text("${item.session.machine} · ${notice.message}", color = if (notice.failed) Red else Muted,
@@ -363,7 +595,17 @@ private fun AgentGroup(parent: Session, children: List<ListedSession>, open: Boo
 }
 
 @Composable
-private fun FocusPicker(board: Board, onFocus: (Focus) -> Unit) {
+private fun FocusPicker(board: Board, quietUntil: Long, onToggleQuiet: (() -> Unit)?, onFocus: (Focus) -> Unit) {
+    if (onToggleQuiet != null) {
+        val minutes = quietMinutesLeft(quietUntil)
+        Action(
+            if (minutes > 0) stringResource(R.string.quiet_active, minutes) else stringResource(R.string.quiet_title),
+            Modifier.fillMaxWidth(),
+            accent = minutes > 0,
+            description = stringResource(if (minutes > 0) R.string.quiet_clear else R.string.quiet_hint),
+            onClick = onToggleQuiet,
+        )
+    }
     Text(stringResource(R.string.focus), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
     Text(stringResource(R.string.focus_hint), color = Muted, fontSize = 14.sp)
     val options = (listOfNotNull(board.pinned) + board.active + board.recent.map { it.session })
@@ -384,16 +626,33 @@ private fun FocusPicker(board: Board, onFocus: (Focus) -> Unit) {
 }
 
 @Composable
-private fun QuickReply(target: Finished, onTextInput: (Boolean) -> Unit, onCancel: () -> Unit, onSend: (String) -> Unit) {
-    val preset = stringResource(if (target.notice.failed) R.string.retry_prompt else R.string.continue_prompt)
+private fun QuickReply(
+    target: Finished,
+    hasChanges: Boolean,
+    testsFailed: Boolean,
+    onTextInput: (Boolean) -> Unit,
+    onCancel: () -> Unit,
+    onSend: (String) -> Unit,
+) {
     var text by remember(target) { mutableStateOf("") }
     DisposableEffect(Unit) {
         onTextInput(true)
         onDispose { onTextInput(false) }
     }
     Subject(target.session, target.session.machine)
-    TextButton({ text = preset }) {
-        Text(stringResource(if (target.notice.failed) R.string.retry_action else R.string.continue_action))
+    val presets = quickReplyPresets(target.notice.failed, target.isUpdate, hasChanges, testsFailed)
+    if (presets.isNotEmpty()) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (preset in presets) {
+                val prompt = stringResource(preset.promptRes)
+                SuggestionChip(
+                    onClick = { text = prompt },
+                    label = { Text(stringResource(preset.labelRes), fontSize = 13.sp) },
+                    colors = SuggestionChipDefaults.suggestionChipColors(containerColor = Wash, labelColor = Color.White),
+                    border = null,
+                )
+            }
+        }
     }
     OutlinedTextField(text, { if (it.length <= 500) text = it }, Modifier.fillMaxWidth(),
         label = { Text(stringResource(R.string.instruction)) }, maxLines = 3,
@@ -402,6 +661,31 @@ private fun QuickReply(target: Finished, onTextInput: (Boolean) -> Unit, onCance
         Action(stringResource(R.string.cancel), Modifier.weight(1f), onClick = onCancel)
         Button({ onSend(text) }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = text.isNotBlank()) {
             Text(stringResource(R.string.send))
+        }
+    }
+}
+
+@Composable
+private fun QueueReply(
+    target: Stop,
+    onTextInput: (Boolean) -> Unit,
+    onCancel: () -> Unit,
+    onSend: (String) -> Unit,
+) {
+    var text by remember(target) { mutableStateOf("") }
+    DisposableEffect(Unit) {
+        onTextInput(true)
+        onDispose { onTextInput(false) }
+    }
+    Subject(target.session, target.session.machine)
+    Text(stringResource(R.string.queue_hint), color = Muted, fontSize = 14.sp)
+    OutlinedTextField(text, { if (it.length <= 500) text = it }, Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.instruction)) }, maxLines = 3,
+        supportingText = { Text("${text.length}/500") })
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Action(stringResource(R.string.cancel), Modifier.weight(1f), onClick = onCancel)
+        Button({ onSend(text) }, Modifier.weight(1f).heightIn(min = 48.dp), enabled = text.isNotBlank()) {
+            Text(stringResource(R.string.queue_action))
         }
     }
 }
@@ -542,14 +826,20 @@ internal fun IslandPanel(
     onDismissRecap: () -> Unit = {},
     onPin: (Session?) -> Unit = {},
     onProgress: (ProgressEvent) -> Unit = {},
+    onLoopChange: (String, LoopDetail?) -> Unit = { _, _ -> },
     onStop: (suspend (Session, Long) -> Unit)? = null,
+    onQueue: (suspend (Session, Long, String) -> Unit)? = null,
     focus: Focus? = null,
     onFocus: (Focus?) -> Unit = {},
+    quietUntil: Long = 0L,
+    onToggleQuiet: (() -> Unit)? = null,
+    onDismissNews: () -> Unit = {},
     privateMode: Boolean = false,
     onTextInput: (Boolean) -> Unit = {},
     onPrompt: (suspend (Finished, String) -> Unit)? = null,
     demoAgents: List<ListedSession> = emptyList(),
     demoChanges: List<FileChange>? = null,
+    demoTestsFailed: Boolean = false,
     onReply: suspend (Session, Ask, Answers) -> Unit,
 ) {
     if (privateMode) {
@@ -565,22 +855,33 @@ internal fun IslandPanel(
     val stopUnknown = stringResource(R.string.stop_unknown)
     val promptUnknown = stringResource(R.string.prompt_unknown)
     val promptChanged = stringResource(R.string.prompt_changed)
+    val queueChanged = stringResource(R.string.queue_changed)
+    val queueUnknown = stringResource(R.string.queue_unknown)
+    val wfApproved = stringResource(R.string.workflow_approved)
+    val wfDeclined = stringResource(R.string.workflow_declined)
     var page by remember { mutableStateOf(Page.SESSIONS) }
     // Keep one request pinned: an incoming event must never replace a button under a finger.
     var selected by remember { mutableStateOf(board.pending.firstOrNull()?.takeUnless { brief || recap?.requests?.contains(it.key) == true }) }
     var finished by remember { mutableStateOf(board.latest.takeIf { board.pending.isEmpty() && !brief }) }
     var stopping by remember { mutableStateOf<Stop?>(null) }
+    var queuing by remember { mutableStateOf<Stop?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val ask = selected
     val result = finished?.notice
     val stop = stopping
+    val queueTarget = queuing
     val session = finished?.session ?: board.sessions.find { it.id == ask?.session }
+    val resultFiles by produceState(demoChanges, finished, hub) {
+        val current = finished
+        value = if (current != null && hub != null) hub.changes(current.session, current.notice) else demoChanges
+    }
     val labels = mutableMapOf<String, String>()
     val entries = when {
         board.problem != null -> emptyList()
         stop != null -> listOf(stop.session)
+        queueTarget != null -> listOf(queueTarget.session)
         session != null -> listOf(session)
         else -> (board.active + listOfNotNull(board.pinned.takeIf { brief })).distinctBy { it.id }
     }
@@ -599,6 +900,7 @@ internal fun IslandPanel(
     val tint = when {
         board.problem != null || result?.failed == true || stop != null -> Red
         ask != null -> Orange
+        finished?.isUpdate == true -> Blue
         result != null -> Green
         else -> Color.White
     }
@@ -607,6 +909,7 @@ internal fun IslandPanel(
         selected = null
         finished = null
         stopping = null
+        queuing = null
         feedback = null
         failed = false
     }
@@ -621,6 +924,8 @@ internal fun IslandPanel(
             } catch (e: Exception) {
                 failed = true
                 feedback = when {
+                    e is MachineUnheard -> e.explanation()
+                    page == Page.QUEUE -> if (e is TurnChanged || e is Incomplete) queueChanged else queueUnknown
                     page == Page.PROMPT -> if (e is TurnChanged || e is Incomplete) promptChanged else promptUnknown
                     e is TurnChanged -> turnChanged
                     stop != null -> stopUnknown
@@ -634,6 +939,7 @@ internal fun IslandPanel(
     fun answer(session: Session, ask: Ask, choice: Choice) = submit {
         onReply(session, ask, ask.pick(choice.value))
         when {
+            ask.kind == "workflow-approval" -> if (choice.value == "approve") wfApproved else wfDeclined
             ask.kind == "form" -> "Respuesta: ${choice.label}"
             choice.value == "once" -> "Permitido una vez"
             else -> "Permiso rechazado"
@@ -641,11 +947,12 @@ internal fun IslandPanel(
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Orange, onPrimary = Color.Black)) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
-            key(ask?.key, finished, stop, page) {
+            key(ask?.key, finished, stop, queueTarget, page) {
                 val maxHeight = if (ask?.kind == "form") 480.dp else 390.dp
+                val sessionUnheard = session != null && board.isUnheard(session)
                 if (ask != null && ask in board.pending && ask.fields.isNotEmpty() &&
                     (page == Page.ANSWER || ask.choices.isEmpty()) && session != null && session.directory.isNotBlank() &&
-                    board.problem == null && feedback == null && !sending) {
+                    !sessionUnheard && board.problem == null && feedback == null && !sending) {
                     val sent = stringResource(R.string.answer_sent)
                     QuestionEditor(ask, session, padding, onTextInput,
                         { if (page == Page.ANSWER) page = Page.SESSIONS else list() }, { onOpen(session.link()) }) {
@@ -662,7 +969,7 @@ internal fun IslandPanel(
                         if (!sending) Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
                     } else if (page == Page.FOCUS) {
                         TextButton(onClick = ::list) { Text(stringResource(R.string.view_sessions)) }
-                        FocusPicker(board) { onFocus(it); list() }
+                        FocusPicker(board, quietUntil, onToggleQuiet) { onFocus(it); list() }
                     } else if (page == Page.QUOTAS) {
                         var revision by remember { mutableIntStateOf(0) }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -674,11 +981,17 @@ internal fun IslandPanel(
                             }
                         }
                         Quotas(hub, revision)
-                    } else if (page == Page.PROMPT && onPrompt != null) {
+                    } else if (page == Page.PROMPT && onPrompt != null && finished != null) {
                         val target = requireNotNull(finished)
                         val sent = stringResource(R.string.sent)
-                        QuickReply(target, onTextInput, { page = Page.SESSIONS }) { text ->
+                        val testsFailed = if (hub != null) hub.testsFailed(target.session, target.notice) else demoTestsFailed
+                        QuickReply(target, resultFiles?.isNotEmpty() == true, testsFailed, onTextInput, { page = Page.SESSIONS }) { text ->
                             submit { onPrompt(target, text); sent }
+                        }
+                    } else if (page == Page.QUEUE && onQueue != null && queueTarget != null) {
+                        val queuedLabel = stringResource(R.string.queued)
+                        QueueReply(queueTarget, onTextInput, ::list) { text ->
+                            submit { onQueue(queueTarget.session, queueTarget.startedAt, text); queuedLabel }
                         }
                     } else if (stop != null && onStop != null) {
                         val stopped = stringResource(R.string.stopped)
@@ -699,16 +1012,34 @@ internal fun IslandPanel(
                         Action(stringResource(R.string.view_sessions), Modifier.fillMaxWidth(), onClick = ::list)
                     } else if (session != null && (ask != null || result != null)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val icon = if (ask != null) R.drawable.hand else if (result?.failed == true) R.drawable.failure else R.drawable.success
+                            val icon = when {
+                                ask != null -> R.drawable.hand
+                                result?.failed == true -> R.drawable.failure
+                                finished?.isUpdate == true -> R.drawable.update
+                                else -> R.drawable.success
+                            }
                             Image(painterResource(icon), null, Modifier.size(19.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(ask?.title ?: if (result?.failed == true) "Error" else "Listo",
-                                Modifier.weight(1f), color = tint, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text(session.machine, Modifier.weight(1f), color = Muted, fontSize = 13.sp,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                            Text(ask?.title ?: when {
+                                result?.failed == true -> stringResource(R.string.failed)
+                                finished?.isUpdate == true -> stringResource(R.string.lead_update)
+                                else -> stringResource(R.string.completed)
+                            }, Modifier.weight(1f), color = tint, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(session.machine, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Subject(session, labels[session.id])
-                        val command = ask?.kind == "permission" && ask.choices.isNotEmpty()
+                        val machineStatus = board.machineStatus(session)
+                        machineStatus?.let { machineWarningNote(it) }?.let { note ->
+                            Text(note, color = if (machineStatus.isUnheard) Red else Yellow, fontSize = 13.sp)
+                        }
+                        ask?.holdReason?.let { hold ->
+                            Text(stringResource(hold.labelRes), color = Yellow, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (ask?.kind == "workflow-approval" && !ask.context.isNullOrBlank()) {
+                            Text(ask.context, color = Muted, fontSize = 13.sp)
+                        }
+                        val command = ask?.kind == "permission" && (ask.choices.isNotEmpty() || ask.holdReason != null)
                         val message = if (ask != null) ask.description else {
                             val notice = requireNotNull(result)
                             val text by produceState(notice.message, session) {
@@ -721,11 +1052,15 @@ internal fun IslandPanel(
                                 .padding(12.dp) else Modifier,
                             fontSize = if (command) 14.sp else 15.sp,
                             fontFamily = if (command) FontFamily.Monospace else FontFamily.Default)
-                        if (ask != null && ask.choices.isNotEmpty() && session.directory.isNotBlank()) {
-                            if (ask.kind == "permission") {
+                        if (ask != null && ask.choices.isNotEmpty() && session.directory.isNotBlank() && !sessionUnheard) {
+                            if (ask.kind == "permission" || ask.kind == "workflow-approval") {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Action("Rechazar", Modifier.weight(1f), reject = true) { answer(session, ask, ask.choices.first()) }
-                                    Action("Permitir una vez", Modifier.weight(1.55f), accent = true) { answer(session, ask, ask.choices.last()) }
+                                    Action(ask.choices.first().label, Modifier.weight(1f), reject = true) {
+                                        answer(session, ask, ask.choices.first())
+                                    }
+                                    Action(ask.choices.last().label, Modifier.weight(1.55f), accent = true) {
+                                        answer(session, ask, ask.choices.last())
+                                    }
                                 }
                             } else {
                                 ask.choices.forEach { choice ->
@@ -740,31 +1075,32 @@ internal fun IslandPanel(
                                 }
                             }
                         } else {
-                            if (finished?.canPrompt == true && onPrompt != null && board.active.none { it.id == session.id }) {
+                            if (finished?.canPrompt == true && onPrompt != null && !sessionUnheard &&
+                                board.active.none { it.id == session.id }) {
                                 Action(stringResource(R.string.quick_reply), Modifier.fillMaxWidth(), accent = true) {
                                     page = Page.PROMPT
                                 }
                             }
                             Action(stringResource(R.string.open_session), Modifier.fillMaxWidth()) { onOpen(session.link()) }
                         }
-                        if (brief || recap != null || board.active.size > 1 || board.pending.size > 1 || result != null || board.recent.isNotEmpty()) {
+                        if (brief || recap != null || board.active.size > 1 || board.pending.size > 1 ||
+                            board.workflows.isNotEmpty() || result != null || board.recent.isNotEmpty()) {
                             TextButton(onClick = ::list, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.view_sessions), color = Muted)
                             }
                         }
                         if (result != null) {
-                            val files by produceState(demoChanges, session) {
-                                if (hub != null) value = hub.changes(session, result)
-                            }
-                            files?.let {
+                            resultFiles?.let {
                                 if (it.isEmpty()) Text(stringResource(R.string.no_changes), color = Muted, fontSize = 13.sp)
                                 else Changes(it)
                             }
                         }
                     } else {
-                        SessionList(board, hub.takeIf { live }, onRefresh, { onOpen(sessionLink(it)) }, { selected = it }, { finished = it },
+                        SessionList(board, hub.takeIf { live }, onRefresh, onOpen, { selected = it }, { finished = it },
                             if (onStop == null) null else { target -> stopping = target },
-                            labels, brief, onPin, recap, onDismissRecap, onProgress, focus, {
+                            if (onQueue == null) null else { target -> queuing = target; page = Page.QUEUE },
+                            labels, brief, onPin, recap, onDismissRecap, onProgress, onLoopChange, focus,
+                            quietUntil, onToggleQuiet, onDismissNews, {
                                 if (it == Page.FOCUS && focus != null) onFocus(null) else page = it
                             }, demoAgents)
                     }

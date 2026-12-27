@@ -15,17 +15,59 @@ internal fun JsonObject.number(key: String) = get(key)?.takeIf {
 internal val identifier = Regex("[a-zA-Z0-9_-]{1,160}")
 private val unsafe = Regex("[\\p{Cc}\\p{Cf}]")
 private val chatDirectory = Regex("""(?:^|/)openchamber/chats/(?:\d{4}-\d{2}-\d{2}/)?session-[\da-fA-F-]+$""")
+private val safetyHoldPattern = Regex("^Held by safety net(?: · ([a-z_]+))?$")
 
 internal fun projectName(directory: String): String {
     val path = directory.replace('\\', '/').trimEnd('/')
     return if (chatDirectory.containsMatchIn(path)) "Chats" else path.substringAfterLast('/')
 }
 
-data class Session(val id: String, val title: String, val directory: String, val machine: String,
-                   val parent: String? = null, val workDone: Boolean = false) {
+data class Session(
+    val id: String,
+    val title: String,
+    val directory: String,
+    val machine: String,
+    val parent: String? = null,
+    val workDone: Boolean = false,
+    val isLead: Boolean = false,
+    val owned: Boolean = false,
+    val scheduled: Boolean = false,
+) {
     val project get() = projectName(directory)
     val origin get() = listOf(project, machine).filter { it.isNotBlank() && it != title }.joinToString(" · ")
     val standalone get() = id.startsWith("workflow-run:")
+    val isOwned get() = owned || parent != null
+    val nodeId get() = MachinePath.nodeId(directory)
+}
+
+enum class SafetyHold {
+    READ_ONLY,
+    WRITES_PROJECT,
+    GIT_HISTORY,
+    DELETES_DATA,
+    SYSTEM_CHANGE,
+    EXTERNAL_SIDE_EFFECT,
+    DATA_EXFILTRATION,
+    SKIPPED,
+    GENERIC;
+
+    companion object {
+        fun parseKind(kind: String?): SafetyHold = when (kind) {
+            "read_only" -> READ_ONLY
+            "writes_project" -> WRITES_PROJECT
+            "git_history" -> GIT_HISTORY
+            "deletes_data" -> DELETES_DATA
+            "system_change" -> SYSTEM_CHANGE
+            "external_side_effect" -> EXTERNAL_SIDE_EFFECT
+            "data_exfiltration" -> DATA_EXFILTRATION
+            else -> GENERIC
+        }
+
+        fun parseMessage(message: String?): SafetyHold? {
+            val match = message?.let(safetyHoldPattern::matchEntire) ?: return null
+            return parseKind(match.groupValues[1].ifBlank { null })
+        }
+    }
 }
 
 data class Choice(val label: String, val value: String, val description: String? = null,
@@ -42,40 +84,54 @@ data class Ask(
     val fields: List<Question> = emptyList(),
     val context: String? = null,
     val messageId: String? = null,
+    val holdReason: SafetyHold? = null,
 ) {
     val key get() = "$session/$kind/$id"
-    val choices get() = if (kind == "permission") permissions else fields.singleOrNull()
+    val choices get() = if (kind == "permission" || kind == "workflow-approval") permissions else fields.singleOrNull()
         ?.takeIf { kind == "form" && it.type == "string" && it.options.size in 2..5 }?.options.orEmpty()
     val allowCustom get() = fields.singleOrNull()?.custom == true
     val title get() = when (kind) {
         "permission" -> "Permiso"
+        "workflow-approval" -> "Aprobar workflow"
         "form" -> "Pregunta"
         else -> if (fields.isNotEmpty()) "Pregunta" else "Revisar en OpenChamber"
     }
 
     fun pick(value: String): Answers {
         require(choices.any { it.value == value })
-        return if (kind == "permission") Answers(decision = value)
+        return if (kind == "permission" || kind == "workflow-approval") Answers(decision = value)
         else Answers(mapOf(fields.single().key to ResponseField(listOf(value))))
     }
 }
 
-private fun reviewAsk(session: String, id: String, kind: String, data: JsonObject) =
-    Ask(session, id, kind, "Abrí la sesión para revisar la solicitud.", emptyList(), source = data)
+private fun reviewAsk(session: String, id: String, kind: String, data: JsonObject,
+                      description: String = "Abrí la sesión para revisar la solicitud.",
+                      holdReason: SafetyHold? = null) =
+    Ask(session, id, kind, description, emptyList(), source = data, holdReason = holdReason)
 
 internal val workflowPage = Regex("workflow:(?:panel:)?([a-zA-Z0-9_-]{1,160}):([a-zA-Z0-9_-]{1,160})")
 
 private fun parseAsk(session: String, kind: String, data: JsonObject): Ask? {
     val id = data.text("id")?.takeIf { identifier.matches(it) || kind == "page" && workflowPage.matches(it) } ?: return null
     if (data.text("sessionID") != session) return null
-    fun review() = reviewAsk(session, id, kind, data)
+    fun review(description: String = "Abrí la sesión para revisar la solicitud.", holdReason: SafetyHold? = null) =
+        reviewAsk(session, id, kind, data, description, holdReason)
     if (kind == "permission") {
-        val action = data.text("action") ?: return review()
-        val resource = data.getAsJsonArray("resources")?.singleOrNull()
-            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString ?: return review()
+        val hold = SafetyHold.parseMessage(data.text("message"))
+        val action = data.text("action") ?: return review(holdReason = hold)
+        val resources = data["resources"]?.takeIf { it.isJsonArray }?.asJsonArray
+            ?.mapNotNull { it.takeIf { e -> e.isJsonPrimitive && e.asJsonPrimitive.isString }?.asString?.takeIf(String::isNotBlank) }
+            .orEmpty()
+        val resource = resources.singleOrNull()
+        if (hold != null) {
+            val preview = resource?.takeIf { !unsafe.containsMatchIn(it) }?.take(140)
+                ?: resources.firstOrNull()?.replace(unsafe, " ")?.take(140)
+                ?: action
+            return review(description = preview, holdReason = hold)
+        }
         val command = data.getAsJsonObject("metadata")?.text("command")
         // Keep held, multiline and ambiguous requests in the full client.
-        if (action != "bash" || data.text("message") != null || resource.isBlank() ||
+        if (action != "bash" || data.text("message") != null || resource == null ||
             (command != null && command != resource) ||
             resource.length > 140 || unsafe.containsMatchIn(resource)) return review()
         return Ask(session, id, kind, resource, listOf(
@@ -134,16 +190,38 @@ fun parseStatus(json: JsonObject): Status {
 
 data class ResultNotice(val session: String, val message: String, val failed: Boolean, val messageId: String? = null)
 data class Finished(val session: Session, val notice: ResultNotice) {
+    val isUpdate get() = !notice.failed && session.isLead
     val canPrompt get() = session.id == notice.session && session.directory.isNotBlank() &&
         identifier.matches(session.id) && notice.messageId?.matches(identifier) == true
 }
 data class FileChange(val path: String, val additions: Int, val deletions: Int)
 
+enum class NewsKind { FAILOVER, PULL_REQUEST, SCHEDULED, WORKFLOW_DONE, WORKFLOW_FAILED }
+
+data class NewsNotice(
+    val id: String,
+    val kind: NewsKind,
+    val title: String,
+    val body: String,
+    val sessionId: String? = null,
+    val url: String? = null,
+    val directory: String? = null,
+    val failed: Boolean = false,
+)
+
+data class PermissionHoldEvent(val sessionId: String, val permissionId: String, val reason: SafetyHold)
+
 internal fun List<ResultNotice>.record(notice: ResultNotice) =
     (listOf(notice) + filterNot { it.session == notice.session }).take(10)
 
-data class Update(val notice: ResultNotice? = null, val questionsChanged: Boolean = false,
-                  val workflowDirectory: String? = null)
+data class Update(
+    val notice: ResultNotice? = null,
+    val questionsChanged: Boolean = false,
+    val workflowDirectory: String? = null,
+    val workflowRun: WorkflowRun? = null,
+    val news: NewsNotice? = null,
+    val permissionHold: PermissionHoldEvent? = null,
+)
 
 private val markdownLink = Regex("""!?\[([^\]]*)]\([^)]*\)""")
 
@@ -163,19 +241,124 @@ internal fun restoreLineBreaks(preview: String, source: String): String {
     }
 }
 
+internal fun parseFailoverNotice(properties: JsonObject): NewsNotice? {
+    val sessionId = properties.text("sessionId")?.takeIf(identifier::matches) ?: return null
+    val providerId = properties.text("providerId") ?: return null
+    return if (properties.text("kind") == "model") {
+        val fromModel = properties.text("modelId") ?: return null
+        val toModel = properties.text("toModelId") ?: return null
+        val toProvider = properties.text("toProviderId")
+        val target = if (toProvider != null && toProvider != providerId) "$toProvider/$toModel" else toModel
+        NewsNotice(
+            id = "failover:model:$sessionId:$toModel",
+            kind = NewsKind.FAILOVER,
+            title = "Cambio de modelo",
+            body = "$fromModel → $target",
+            sessionId = sessionId,
+        )
+    } else {
+        val toAccount = properties.text("toAccount") ?: return null
+        val fromAccount = properties.text("fromAccount")
+        val body = if (fromAccount != null) "$providerId · $fromAccount → $toAccount" else "$providerId · $toAccount"
+        NewsNotice(
+            id = "failover:account:$sessionId:$toAccount",
+            kind = NewsKind.FAILOVER,
+            title = "Cambio de cuenta",
+            body = body,
+            sessionId = sessionId,
+        )
+    }
+}
+
+internal fun parsePermissionHoldEvent(type: String, properties: JsonObject): PermissionHoldEvent? {
+    val sessionId = properties.text("sessionId")?.takeIf(identifier::matches) ?: return null
+    val permissionId = properties.text("permissionId")?.takeIf(identifier::matches) ?: return null
+    val reason = if (type.endsWith("safety-skipped")) SafetyHold.SKIPPED
+        else SafetyHold.parseKind(properties.text("kind"))
+    return PermissionHoldEvent(sessionId, permissionId, reason)
+}
+
+internal fun parseWorkflowNews(run: WorkflowRun): NewsNotice? = when (run.state) {
+    WorkflowState.COMPLETED -> NewsNotice(
+        id = "workflow:done:${run.id}",
+        kind = NewsKind.WORKFLOW_DONE,
+        title = "Workflow finalizado",
+        body = run.resultPreview?.take(220) ?: run.name,
+        sessionId = run.sessionKey,
+        directory = run.directory.takeIf(String::isNotBlank),
+        failed = false,
+    )
+    WorkflowState.FAILED -> NewsNotice(
+        id = "workflow:fail:${run.id}",
+        kind = NewsKind.WORKFLOW_FAILED,
+        title = "Falló el workflow",
+        body = run.error?.take(220) ?: run.name,
+        sessionId = run.sessionKey,
+        directory = run.directory.takeIf(String::isNotBlank),
+        failed = true,
+    )
+    else -> null
+}
+
 fun parseEvent(data: String): Update? {
     val event = JsonParser.parseString(data).asJsonObject
-    return when (event.text("type")) {
+    return when (val type = event.text("type")) {
         "openchamber:notification-stream-ready" -> Update()
         "openchamber:session-status" -> Update(questionsChanged = event.obj("properties")?.text("status") == "idle")
-        "openchamber:render-later.updated", "openchamber:workflow-run",
-        "openchamber:page-waiting", "openchamber:page-settled" -> Update(questionsChanged = true)
+        "openchamber:render-later.updated", "openchamber:page-waiting", "openchamber:page-settled" ->
+            Update(questionsChanged = true)
+        "openchamber:workflow-run" -> {
+            val run = event.obj("properties")?.obj("run")?.let { parseWorkflowRun(it) }
+            Update(questionsChanged = true, workflowDirectory = run?.directory?.takeIf(String::isNotBlank),
+                workflowRun = run, news = run?.let(::parseWorkflowNews))
+        }
+        "openchamber:routing.permission-held", "openchamber:routing.safety-skipped" -> {
+            val hold = event.obj("properties")?.let { parsePermissionHoldEvent(type, it) }
+            Update(questionsChanged = true, permissionHold = hold)
+        }
+        "openchamber:limit-failover" -> {
+            val news = event.obj("properties")?.let(::parseFailoverNotice) ?: return null
+            Update(news = news)
+        }
+        "openchamber:scheduled-task-ran" -> {
+            val props = event.obj("properties") ?: return null
+            val status = props.text("status") ?: return null
+            val taskId = props.text("taskId") ?: return null
+            val sessionId = props.text("sessionId")?.takeIf(identifier::matches)
+            if (status == "error") {
+                Update(news = NewsNotice(
+                    id = "scheduled:error:$taskId:${props.number("ranAt") ?: 0}",
+                    kind = NewsKind.SCHEDULED,
+                    title = "Falló una tarea programada",
+                    body = taskId,
+                    sessionId = sessionId,
+                    failed = true,
+                ))
+            } else Update()
+        }
         "openchamber:session-activity" -> if (event.getAsJsonObject("properties").text("phase") == "idle") null else Update()
         "openchamber:notification" -> {
             val info = event.getAsJsonObject("properties")
             val kind = info.text("kind")
             if (kind == "question") return Update(questionsChanged = true,
                 workflowDirectory = info.text("directory")?.takeIf { info.text("workflowRunId") != null })
+            if (kind == "pull-request") {
+                val title = info.text("title") ?: "Pull request"
+                val body = info.text("body").orEmpty()
+                val tag = info.text("tag") ?: "pr:$title:$body"
+                val url = info.text("itemUrl")?.takeIf { it.startsWith("https://") }
+                val failed = tag.endsWith("-checks-failed") ||
+                    title.contains("fail", ignoreCase = true) || title.contains("fall", ignoreCase = true)
+                return Update(news = NewsNotice(
+                    id = tag,
+                    kind = NewsKind.PULL_REQUEST,
+                    title = title.take(120),
+                    body = body.take(240),
+                    url = url,
+                    directory = info.text("directory"),
+                    failed = failed,
+                ))
+            }
             val id = info.text("sessionId")?.takeIf(identifier::matches) ?: return Update()
             if (kind != "ready" && kind != "error") return Update()
             val body = info.text("body")
@@ -198,6 +381,10 @@ data class Board(
     val pinned: Session? = null,
     val models: Map<String, SessionModel> = emptyMap(),
     val warnings: Map<String, Warning> = emptyMap(),
+    val loopDetails: Map<String, LoopDetail> = emptyMap(),
+    val machines: Map<String, MachineStatus> = emptyMap(),
+    val workflows: List<WorkflowRun> = emptyList(),
+    val news: NewsNotice? = null,
 ) {
     val active get() = sessions.filter { it.id != result?.session }
     val latest get() = result?.let { notice ->
@@ -207,15 +394,26 @@ data class Board(
     val lineEnd: String get() {
         if (problem != null) return "OpenChamber"
         val id = lead
-        val session = sessions.find { it.id == id } ?: return "OpenChamber"
-        return session.project.ifBlank { session.machine }.take(80)
+        val session = sessions.find { it.id == id }
+        if (session != null) return session.project.ifBlank { session.machine }.take(80)
+        news?.let { return it.body.ifBlank { "OpenChamber" }.take(80) }
+        return "OpenChamber"
     }
     val summary get() = when {
         problem != null -> problem
         pending.isNotEmpty() -> "${pending.size} por responder"
-        result != null -> if (result.failed) "Error" else "Listo"
+        result != null -> when {
+            result.failed -> "Error"
+            latest?.isUpdate == true -> "Actualización"
+            else -> "Listo"
+        }
+        active.isEmpty() && workflows.isNotEmpty() -> if (workflows.size == 1) "1 workflow activo" else "${workflows.size} workflows activos"
+        active.isEmpty() && news != null -> news.title
         active.isEmpty() -> "Sin sesiones activas"
         active.size == 1 -> "1 sesión activa"
         else -> "${active.size} sesiones activas"
     }
+
+    fun machineStatus(session: Session): MachineStatus? = session.nodeId?.let { machines[it] }
+    fun isUnheard(session: Session): Boolean = machineStatus(session)?.isUnheard == true
 }
